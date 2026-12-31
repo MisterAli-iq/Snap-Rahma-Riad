@@ -1,0 +1,160 @@
+<resources>
+    <string name="app_name">ستوريات رحمة رياض</string>
+    <string name="artist_name">رحمة رياض</string>
+    <string name="artist_handle">@rahmariad</string>
+    <string name="artist_badge">الحساب الرسمي على سناب شات</string>
+
+    <string name="action_select_all">تحديد الكل</string>
+    <string name="action_deselect_all">إلغاء التحديد</string>
+    <string name="action_select">تحديد</string>
+    <string name="action_cancel">إلغاء</string>
+    <string name="action_refresh">تحديث الستوريات</string>
+    <string name="action_downloads">التنزيلات</string>
+    <string name="action_delete">حذف</string>
+    <string name="action_share_file">مشاركة الملف</string>
+    <string name="action_retry">إعادة المحاولة</string>
+    <string name="action_open_snapchat">فتح في سناب شات</string>
+    <string name="action_switch_username">تغيير يوزر السناب مؤقتاً</string>
+    <string name="action_switch_temporary">تبديل مؤقت</string>
+    <string name="action_save_and_switch">حفظ وتبديل</string>
+    <string name="action_save">حفظ</string>
+    <string name="action_save_and_name">حفظ وتسمية</string>
+    <string name="action_rename_account">تسمية الحساب</string>
+    <string name="action_pin_account">تثبيت</string>
+    <string name="action_unpin_account">إلغاء التثبيت</string>
+    <string name="action_return_default_rahma">العودة إلى رحمة رياض (@rahmariad)</string>
+    <string name="action_return_short">رحمة رياض</string>
+    <string name="action_direct_download">تنزيل مباشر بجودة عالية</string>
+    <string name="action_browse_shared_author">عرض حساب @%1$s مؤقتاً</string>
+    <string name="action_download_selected">تنزيل المحدد</string>
+    <string name="action_merge_and_download">دمج وتنزيل</string>
+    <string name="action_download_single">تنزيل بجودة عالية</string>
+    <string name="action_share">مشاركة</string>
+    <string name="action_close">إغلاق</string>
+    <string name="action_previous">السابق</string>
+    <string name="action_next">التالي</string>
+    <string name="action_mute">كتم الصوت</string>
+    <string name="action_unmute">تشغيل الصوت</string>
+    <string name="action_play">تشغيل</string>
+    <string name="action_pause">إيقاف مؤقت</string>
+    <string name="action_hide_username_watermark">إخفاء اليوزر</string>
+    <string name="action_show_original_video">الأصلي</string>
+    <string name="cd_toggle_watermark_hide">تبديل إخفاء يوزر الحساب من الفيديو</string>
+
+    <string name="switcher_title">تغيير يوزر السناب شات</string>
+    <string name="switcher_subtitle">التبديل المؤقت يعود تلقائياً إلى @rahmariad عند الخروج ما لم تقم بتثبيت الحساب</string>
+    <string name="switcher_username_label">يوزر سناب شات أو رابط الحساب</string>
+    <string name="switcher_username_placeholder">مثال: username أو رابط ملف شخصي</string>
+    <string name="switcher_custom_name_label">اسم مخصص (اختياري)</string>
+    <string name="switcher_custom_name_placeholder">مثال: حساب صديقي</string>
+    <string name="switcher_default_badge">الحساب الافتراضي</string>
+    <string name="switcher_active_now">مفعّل الآن</string>
+    <string name="switcher_recent_accounts_title">تم عرضها مؤخراً (%1$d)</string>
+    <string name="switcher_recent_empty_hint">أي يوزر تضيفه أو تتصفحه سيُحفظ دائماً هنا للعودة إليه بسرعة.</string>
+    <string name="action_clear_recent">مسح السجل</string>
+    <string name="action_remove_from_recent">إزالة من السجل</string>
+    <string name="switcher_saved_accounts_title">الحسابات المحفوظة (%1$d)</string>
+    <string name="switcher_saved_empty_hint">احفظ أي يوزر هنا لتسميته والضغط عليه للتبديل السريع أو تثبيته ليبقى بعد إغلاق التطبيق.</string>
+    <string name="badge_temporary">مؤقت</string>
+    <string name="badge_pinned">مثبّت</string>
+    <string name="rename_dialog_title">تسمية وحفظ الحساب</string>
+
+    <string name="shared_post_title">منشور مشارَك</string>
+    <string name="shared_post_loading">جاري استخراج الفيديو أو الصورة من رابط سناب شات…</string>
+    <string name="shared_post_downloaded">تم التنزيل في المعرض</string>
+
+    <string name="filter_all">الكل</string>
+    <string name="filter_videos">فيديوهات</string>
+    <string name="filter_photos">صور</string>
+
+    <string name="action_sort">فرز</string>
+    <string name="sort_newest">الأحدث</string>
+    <string name="sort_oldest">الأقدم</string>
+    <string name="sort_most_popular">الأكثر رواجاً</string>
+    <string name="cd_sort_media">فرز المحتوى حسب الأحدث أو الأقدم أو الأكثر رواجاً</string>
+
+    <string name="section_all">الكل</string>
+    <string name="section_stories">الستوريات</string>
+    <string name="section_posts">المنشورات</string>
+    <string name="story_sub_active">القصص النشطة</string>
+    <string name="story_sub_pinned">أبرز القصص</string>
+    <string name="action_browse_active_stories">تصفح القصص النشطة (%1$d)</string>
+    <string name="action_browse_pinned_stories">تصفح أبرز القصص (%1$d)</string>
+    <string name="action_browse_posts">تصفح المنشورات (%1$d)</string>
+    <string name="action_browse_stories">تصفح الستوريات (%1$d)</string>
+    <string name="developer_rights_badge">✪Mister Ali</string>
+    <string name="developer_rights_footer">جميع الحقوق محفوظة • ✪Mister Ali</string>
+
+    <string name="label_video">فيديو</string>
+    <string name="label_photo">صورة</string>
+    <string name="label_saved">تم الحفظ</string>
+    <string name="label_hd">HD</string>
+    <string name="label_selected_count">تم تحديد %1$d</string>
+    <string name="label_stories_count">%1$d ستوري</string>
+    <string name="label_posts_count">%1$d منشور</string>
+    <string name="label_videos_count">%1$d فيديو</string>
+    <string name="label_photos_count">%1$d صورة</string>
+    <string name="label_merge_order_hint">يُدمج بالترتيب من الأول إلى الأخير بدون قص أو تقطيع</string>
+
+    <string name="state_loading_stories">جاري جلب ستوريات ومنشورات @%1$s…</string>
+    <string name="state_empty_all_title">لا توجد صور أو فيديوهات متاحة حالياً</string>
+    <string name="state_empty_all_subtitle">لم يتم العثور على صور أو فيديوهات أو قصص عامة على الحساب (@%1$s) حالياً. اسحب للأسفل للتحديث والمحاولة مجدداً.</string>
+    <string name="state_empty_title">لا توجد قصص نشطة حالياً</string>
+    <string name="state_empty_subtitle">قد لا توجد قصص نشطة منشورة خلال آخر 24 ساعة على الحساب (@%1$s). يمكنك تصفح القصص المثبتة أو المنشورات أو السحب للأسفل للتحديث.</string>
+    <string name="state_empty_pinned_title">لا توجد قصص مثبتة حالياً</string>
+    <string name="state_empty_pinned_subtitle">لم يتم العثور على قصص مثبتة (هايلايت) عامة على الحساب (@%1$s) حالياً. يمكنك تصفح القصص النشطة أو المنشورات.</string>
+    <string name="state_empty_posts_title">لا توجد منشورات متاحة حالياً</string>
+    <string name="state_empty_posts_subtitle">لم يتم العثور على منشورات أو أضواء محفوظة على الحساب (@%1$s) حالياً. اسحب للأسفل للتحديث والمحاولة مجدداً.</string>
+    <string name="state_error_title">تعذّر تحميل المحتوى</string>
+    <string name="state_error_network">تأكد من اتصالك بالإنترنت وصحة اسم الحساب ثم اسحب للأسفل للتحديث.</string>
+
+    <string name="downloads_title">التنزيلات</string>
+    <string name="downloads_subtitle_count">%1$d ملف محفوظ في المعرض</string>
+    <string name="downloads_empty_title">لا توجد تنزيلات بعد</string>
+    <string name="downloads_empty_subtitle">كل الفيديوهات والصور والفيديوهات المدمجة التي تحفظها ستظهر هنا تلقائياً.</string>
+    <string name="label_merged_badge">مدمج</string>
+    <string name="msg_download_deleted">تم حذف الملف من المعرض</string>
+    <string name="msg_download_delete_failed">تعذّر حذف الملف</string>
+
+    <string name="progress_downloading_title">جاري التنزيل بجودة عالية</string>
+    <string name="progress_downloading_item">تنزيل %1$d من %2$d…</string>
+    <string name="progress_merging_download">جاري تجهيز الفيديو %1$d من %2$d للدمج…</string>
+    <string name="progress_merging_combine">جاري دمج %1$d فيديو في ملف واحد بدون قص… %2$d%%</string>
+    <string name="progress_saving_gallery">جاري الحفظ في المعرض…</string>
+
+    <string name="msg_download_success_single">تم الحفظ في المعرض بجودة عالية</string>
+    <string name="msg_download_success_multi">تم حفظ %1$d ملف في المعرض بنجاح</string>
+    <string name="msg_download_partial">تم حفظ %1$d من أصل %2$d ملف</string>
+    <string name="msg_merge_success">تم دمج %1$d فيديو وحفظه في المعرض بنجاح</string>
+    <string name="msg_merge_need_two_videos">اختر فيديوهين على الأقل للدمج والتنزيل</string>
+    <string name="msg_merge_failed">تعذّر دمج الفيديوهات: %1$s</string>
+    <string name="msg_download_failed">فشل التنزيل، يرجى المحاولة مرة أخرى</string>
+    <string name="msg_permission_needed">يلزم منح صلاحية التخزين لحفظ الوسائط في المعرض</string>
+
+    <string name="cd_profile_avatar">صورة الملف الشخصي</string>
+    <string name="cd_story_thumbnail">معاينة الستوري رقم %1$d</string>
+    <string name="cd_story_media">عرض الستوري رقم %1$d</string>
+    <string name="cd_select_toggle">تحديد أو إلغاء تحديد الستوري رقم %1$d</string>
+    <string name="cd_stage_banner">خلفية المسرح الذهبية</string>
+
+    <string name="settings_title">الإعدادات</string>
+    <string name="action_settings">الإعدادات</string>
+    <string name="settings_updates_title">تحديثات التطبيق</string>
+    <string name="settings_updates_subtitle">التحقق من أحدث إصدار عبر GitHub Releases</string>
+    <string name="settings_watermark_subtitle">إخفاء يوزر الحساب عند تشغيل وتنزيل الفيديوهات</string>
+    <string name="updates_badge_available">تحديث v%1$s</string>
+    <string name="updates_badge_up_to_date">محدّث</string>
+    <string name="updates_badge_checking">جاري الفحص…</string>
+    <string name="updates_current_version_line">الإصدار الحالي: v%1$s (رقم البناء %2$d)</string>
+    <string name="updates_last_checked_line">آخر فحص: %1$s</string>
+    <string name="updates_up_to_date_message">التطبيق محدّث على أحدث إصدار متاح (v%1$s).</string>
+    <string name="updates_apk_size_line">حجم ملف التحديث: %1$s</string>
+    <string name="updates_changelog_title">ملاحظات التحديث</string>
+    <string name="action_check_updates">البحث عن التحديثات</string>
+    <string name="action_download_update">تنزيل التحديث</string>
+    <string name="action_open_releases_page">فتح صفحة الإصدارات</string>
+    <string name="settings_auto_check_updates_title">الفحص التلقائي عن التحديثات</string>
+    <string name="settings_auto_check_updates_subtitle">فحص هادئ في الخلفية كل 30 دقيقة عند فتح التطبيق</string>
+    <string name="action_expand">توسيع</string>
+    <string name="action_collapse">طي</string>
+</resources>

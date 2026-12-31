@@ -1,0 +1,470 @@
+package com.example.data
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class SnapchatStoryRepositoryTest {
+
+    private val repo = SnapchatStoryRepository()
+
+    @Test
+    fun `separates active stories, pinned stories (highlights), and spotlight posts from NEXT_DATA`() {
+        val sampleHtml = """
+            <html><head></head><body>
+            <script id="__NEXT_DATA__" type="application/json">
+            {
+              "props": {
+                "pageProps": {
+                  "userProfile": {
+                    "publicProfileInfo": {
+                      "title": "رحمة رياض",
+                      "profilePictureUrl": "https://cf-st.sc-cdn.net/d/avatar.jpg"
+                    }
+                  },
+                  "story": {
+                    "snapList": [
+                      {
+                        "snapId": {"value": "s2"},
+                        "snapMediaType": 1,
+                        "timestampInSec": {"value": "1735500200"},
+                        "snapUrls": {
+                          "mediaUrl": "https://bolt-gcdn.sc-cdn.net/3/AbCdEf.1034.IRZXSOY?mo=Gl123&uc=8",
+                          "mediaPreviewUrl": {"value": "https://cf-st.sc-cdn.net/aps/bolt/thumb._RS0,640_FMjpeg"}
+                        }
+                      },
+                      {
+                        "snapId": {"value": "s1"},
+                        "snapMediaType": 0,
+                        "timestampInSec": {"value": "1735500100"},
+                        "snapUrls": {
+                          "mediaUrl": "https://cf-st.sc-cdn.net/d/story_photo_1.jpg"
+                        }
+                      }
+                    ]
+                  },
+                  "curatedHighlights": [
+                    {
+                      "storyTitle": {"value": "حفلات 2026"},
+                      "snapList": [
+                        {
+                          "snapId": {"value": "h1"},
+                          "snapUrls": {
+                            "mediaUrl": "https://bolt-gcdn.sc-cdn.net/3/HighlightVid.1034.IRZXSOY?mo=Gl999&uc=8",
+                            "mediaPreviewUrl": {"value": "https://cf-st.sc-cdn.net/aps/bolt/h1._RS0,640_FMjpeg"}
+                          }
+                        }
+                      ]
+                    }
+                  ],
+                  "spotlightHighlights": [
+                    {
+                      "storyTitle": {"value": "كواليس"},
+                      "snapList": [
+                        {
+                          "snapId": {"value": "sp1"},
+                          "snapUrls": {
+                            "mediaUrl": "https://cf-st.sc-cdn.net/d/spotlight_vid?bo=Eg0aABoA&uc=8"
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+            </script>
+            </body></html>
+        """.trimIndent()
+
+        val payload = repo.parseHtmlDocument(sampleHtml)
+        assertNotNull(payload)
+        payload!!
+
+        assertEquals("رحمة رياض", payload.profile.displayName)
+        // Active Stories (القصص النشطة)
+        assertEquals(2, payload.stories.size)
+        assertEquals(MediaType.PHOTO, payload.stories[0].mediaType)
+        assertEquals(MediaType.VIDEO, payload.stories[1].mediaType)
+        assertEquals(StorySubSection.ACTIVE, payload.stories[0].storySubSection)
+
+        // Pinned Stories / Highlights (القصص المثبتة)
+        assertEquals(1, payload.pinnedStories.size)
+        assertEquals(MediaType.VIDEO, payload.pinnedStories[0].mediaType)
+        assertEquals(StorySubSection.PINNED, payload.pinnedStories[0].storySubSection)
+
+        // Spotlight Posts (المنشورات)
+        assertEquals(1, payload.posts.size)
+        assertEquals(MediaType.VIDEO, payload.posts[0].mediaType)
+    }
+
+    @Test
+    fun `routes JSON-LD and OG media on dedicated story page into active stories`() {
+        val dedicatedStoryHtml = """
+            <html><head>
+            <script type="application/ld+json">
+            {
+              "@type": "VideoObject",
+              "name": "ستوري نشط",
+              "contentUrl": "https://bolt-gcdn.sc-cdn.net/3/ActiveStoryLd.1034.IRZXSOY?mo=GlAAA&uc=8",
+              "thumbnailUrl": "https://cf-st.sc-cdn.net/aps/bolt/thumb_active._RS0,640_FMjpeg",
+              "uploadDate": "2026-12-30T10:00:00Z"
+            }
+            </script>
+            </head><body></body></html>
+        """.trimIndent()
+
+        val payload = repo.parseHtmlDocument(
+            html = dedicatedStoryHtml,
+            targetUsername = "rahmariad",
+            isDedicatedStoryPage = true,
+        )
+        assertNotNull(payload)
+        payload!!
+
+        assertEquals(1, payload.stories.size)
+        assertEquals(StorySubSection.ACTIVE, payload.stories[0].storySubSection)
+        assertEquals(MediaType.VIDEO, payload.stories[0].mediaType)
+        assertEquals(0, payload.posts.size)
+    }
+
+    @Test
+    fun `parses JSON-LD VideoObject posts and escaped RSC story chunks`() {
+        val html = """
+            <html><head>
+            <script type="application/ld+json">
+            {
+              "@type": "VideoObject",
+              "name": "أغنية رحمة رياض",
+              "contentUrl": "https://bolt-gcdn.sc-cdn.net/3/Spot123.1034.IRZXSOY?mo=GlABC&uc=8",
+              "thumbnailUrl": "https://cf-st.sc-cdn.net/aps/bolt/thumb1._RS0,640_FMjpeg",
+              "uploadDate": "2026-12-28T10:00:00Z"
+            }
+            </script>
+            </head><body>
+            <script>self.__next_f.push([1,"{\"story\":{\"snapList\":[{\"snapId\":{\"value\":\"rsc1\"},\"snapMediaType\":1,\"snapUrls\":{\"mediaUrl\":\"https:\/\/bolt-gcdn.sc-cdn.net\/3\/StoryRsc.1034.IRZXSOY?mo=GlXYZ\u0026uc=8\"}}]}}"])</script>
+            </body></html>
+        """.trimIndent()
+
+        val payload = repo.parseHtmlDocument(html)
+        assertNotNull(payload)
+        payload!!
+
+        assertEquals(1, payload.stories.size)
+        assertEquals(MediaType.VIDEO, payload.stories[0].mediaType)
+        assertTrue(payload.stories[0].mediaUrl.contains("StoryRsc.1034.IRZXSOY"))
+
+        assertEquals(1, payload.posts.size)
+        assertEquals(MediaType.VIDEO, payload.posts[0].mediaType)
+        assertEquals("أغنية رحمة رياض", payload.posts[0].title)
+    }
+
+    @Test
+    fun `parses Next js _next data JSON payload without outer props wrapper`() {
+        val nextDataApiJson = """
+            {
+              "pageProps": {
+                "story": {
+                  "snapList": [
+                    {
+                      "snapId": {"value": "api_s1"},
+                      "snapMediaType": 1,
+                      "snapUrls": {
+                        "mediaUrl": "https://bolt-gcdn.sc-cdn.net/3/NextApiStory.1034.IRZXSOY?mo=Gl9&uc=8"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val payload = repo.parseNextData(nextDataApiJson, "rahmariad")
+        assertEquals(1, payload.stories.size)
+        assertEquals(StorySubSection.ACTIVE, payload.stories[0].storySubSection)
+        assertEquals(MediaType.VIDEO, payload.stories[0].mediaType)
+    }
+
+    @Test
+    fun `does not accept empty query-only NEXT_DATA shell as valid hydrated profile`() {
+        val emptyShellHtml = """
+            <html><body>
+            <script id="__NEXT_DATA__" type="application/json">
+            {"props":{"pageProps":{}},"query":{"username":"rahmariad"}}
+            </script>
+            </body></html>
+        """.trimIndent()
+
+        val payload = repo.parseHtmlDocument(emptyShellHtml)
+        assertNull(payload)
+    }
+
+    @Test
+    fun `absorbs both photos and videos cleanly without misclassifying mo= photos as videos`() {
+        val payload = repo.parseLiveBrowserCapture(
+            nextDataJson = """
+            {
+              "props": {
+                "pageProps": {
+                  "publicStory": {
+                    "snapList": [
+                      {
+                        "snapId": {"value": "st_photo_1"},
+                        "snapUrls": {
+                          "mediaUrl": "https://cf-st.sc-cdn.net/d/PhotoHash.400.IRZXSOY?mo=GlPhoto&uc=8"
+                        }
+                      },
+                      {
+                        "snapId": {"value": "st_vid_1"},
+                        "snapMediaType": 1,
+                        "snapUrls": {
+                          "mediaUrl": "https://bolt-gcdn.sc-cdn.net/3/LiveStory1.1034.IRZXSOY?mo=Gl111&uc=8"
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+            """.trimIndent(),
+            capturedChunks = emptyList(),
+            domMedia = listOf(
+                DomMediaEntry(
+                    mediaUrl = "https://cf-st.sc-cdn.net/d/PostPhoto1.1023.ABC?mo=GlImg&uc=8",
+                    thumbnailUrl = "https://cf-st.sc-cdn.net/d/PostPhoto1.1023.ABC?mo=GlImg&uc=8",
+                    isVideo = false,
+                    title = "صورة",
+                    isStoryHint = false,
+                )
+            ),
+            sniffedMediaUrls = listOf(
+                SniffedCdnUrl(
+                    url = "https://bolt-gcdn.sc-cdn.net/3/LivePost1.1034.IRZXSOY?mo=Gl222&uc=8",
+                    isVideo = true,
+                    isFromStoryContext = false,
+                ),
+            ),
+            pageHtml = null,
+        )
+
+        assertEquals(2, payload.stories.size)
+        assertEquals(MediaType.PHOTO, payload.stories[0].mediaType)
+        assertEquals(MediaType.VIDEO, payload.stories[1].mediaType)
+        assertEquals(2, payload.posts.size)
+        assertEquals(MediaType.PHOTO, payload.posts[0].mediaType)
+        assertEquals(MediaType.VIDEO, payload.posts[1].mediaType)
+    }
+
+    @Test
+    fun `extracts ALL items across NEXT_DATA plus RSC chunks with unique IDs and discovers highlight IDs`() {
+        val html = """
+            <html><body>
+            <script id="__NEXT_DATA__" type="application/json">
+            {
+              "props": {
+                "pageProps": {
+                  "story": {
+                    "snapList": [
+                      {
+                        "snapId": {"value": "shared_0"},
+                        "snapMediaType": 0,
+                        "snapUrls": {"mediaUrl": "https://cf-st.sc-cdn.net/d/story_a.400.ABC?mo=1"}
+                      }
+                    ]
+                  },
+                  "curatedHighlights": [
+                    {
+                      "storyId": {"value": "W7_HighlightAlbum123"},
+                      "snapList": [
+                        {
+                          "snapId": {"value": "shared_0"},
+                          "snapMediaType": 0,
+                          "snapUrls": {"mediaUrl": "https://cf-st.sc-cdn.net/d/post_a.400.ABC?mo=1"}
+                        }
+                      ]
+                    },
+                    {
+                      "storyId": {"value": "W7_HighlightAlbum456"},
+                      "snapList": [
+                        {
+                          "snapId": {"value": "shared_0"},
+                          "snapMediaType": 1,
+                          "snapUrls": {"mediaUrl": "https://bolt-gcdn.sc-cdn.net/3/post_b.1034.IRZXSOY?mo=2"}
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+            </script>
+            <script>self.__next_f.push([1,"{\"publicStory\":{\"snapList\":[{\"snapId\":{\"value\":\"s_rsc_2\"},\"snapMediaType\":1,\"snapUrls\":{\"mediaUrl\":\"https:\/\/bolt-gcdn.sc-cdn.net\/3\/story_b.1034.IRZXSOY?mo=3\"}}]}}"])</script>
+            </body></html>
+        """.trimIndent()
+
+        val payload = repo.parseHtmlDocument(html)
+        assertNotNull(payload)
+        payload!!
+
+        // Both story_a (NEXT_DATA) and story_b (RSC chunk) must be in Active Stories!
+        assertEquals(2, payload.stories.size)
+        // Both highlights must be in Pinned Stories with distinct Compose IDs despite sharing snapId "shared_0"!
+        assertEquals(2, payload.pinnedStories.size)
+        assertTrue(payload.pinnedStories[0].id != payload.pinnedStories[1].id)
+
+        val highlightIds = repo.extractHighlightIds(html)
+        assertEquals(listOf("W7_HighlightAlbum123", "W7_HighlightAlbum456"), highlightIds)
+    }
+
+    @Test
+    fun `prefers clean unwatermarked spotlight snapUrls over watermarked spotlightStoryMetadata for same storyId while keeping extra videos`() {
+        val html = """
+            <html><head>
+            <script type="application/ld+json">
+            {
+              "@type": "VideoObject",
+              "name": "فيديو إضافي",
+              "contentUrl": "https://bolt-gcdn.sc-cdn.net/3/ExtraLdVideo.1034.IRZXSOY?uc=8",
+              "thumbnailUrl": "https://cf-st.sc-cdn.net/aps/bolt/thumb_extra.jpg"
+            }
+            </script>
+            </head><body>
+            <script id="__NEXT_DATA__" type="application/json">
+            {
+              "props": {
+                "pageProps": {
+                  "spotlightHighlights": [
+                    {
+                      "storyId": {"value": "W7_Spot1"},
+                      "storyTitle": {"value": "أضواء نظيفة"},
+                      "snapList": [
+                        {
+                          "snapId": {"value": "clean_sp1"},
+                          "snapMediaType": 1,
+                          "snapUrls": {
+                            "mediaUrl": "https://bolt-gcdn.sc-cdn.net/3/CleanRawVideo.1034.IRZXSOY?uc=8"
+                          }
+                        }
+                      ]
+                    }
+                  ],
+                  "spotlightStoryMetadata": [
+                    {
+                      "storyId": "W7_Spot1",
+                      "videoMetadata": {
+                        "contentUrl": "https://bolt-gcdn.sc-cdn.net/3/WatermarkedMeta.1034.IRZXSOY?wm=1",
+                        "thumbnailUrl": "https://cf-st.sc-cdn.net/aps/bolt/thumb.jpg"
+                      }
+                    },
+                    {
+                      "storyId": "W7_Spot2",
+                      "videoMetadata": {
+                        "contentUrl": "https://bolt-gcdn.sc-cdn.net/3/SecondSpotMeta.1034.IRZXSOY?uc=8",
+                        "thumbnailUrl": "https://cf-st.sc-cdn.net/aps/bolt/thumb2.jpg"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+            </script>
+            </body></html>
+        """.trimIndent()
+
+        val payload = repo.parseHtmlDocument(html)
+        assertNotNull(payload)
+        payload!!
+
+        // Must keep CleanRawVideo (not WatermarkedMeta for same W7_Spot1), PLUS SecondSpotMeta (W7_Spot2) and ExtraLdVideo!
+        assertEquals(3, payload.posts.size)
+        val urls = payload.posts.map { it.mediaUrl }
+        assertTrue(urls.any { it.contains("CleanRawVideo") })
+        assertTrue(urls.any { it.contains("SecondSpotMeta") })
+        assertTrue(urls.any { it.contains("ExtraLdVideo") })
+        assertTrue(urls.none { it.contains("WatermarkedMeta") })
+    }
+
+    @Test
+    fun `harvests raw Snapchat CDN photos and videos plus highlight cover images with zero drops`() {
+        val html = """
+            <html><body>
+            <script id="__NEXT_DATA__" type="application/json">
+            {
+              "props": {
+                "pageProps": {
+                  "curatedHighlights": [
+                    {
+                      "storyId": {"value": "W7_CoverOnlyAlbum"},
+                      "storyTitle": {"value": "VOGUE Ball 2026"},
+                      "thumbnailUrl": {"value": "https://cf-st.sc-cdn.net/d/vogue_cover_photo.jpg"}
+                    }
+                  ]
+                }
+              }
+            }
+            </script>
+            <img src="https://cf-st.sc-cdn.net/d/extra_raw_photo_99.jpg" />
+            <video src="https://bolt-gcdn.sc-cdn.net/3/ExtraRawClip.1034.IRZXSOY?uc=8"></video>
+            </body></html>
+        """.trimIndent()
+
+        val payload = repo.parseHtmlDocument(html)
+        assertNotNull(payload)
+        payload!!
+
+        assertEquals(1, payload.pinnedStories.size)
+        assertTrue(payload.pinnedStories[0].mediaUrl.contains("vogue_cover_photo.jpg"))
+
+        assertEquals(2, payload.posts.size)
+        assertTrue(payload.posts.any { it.mediaType == MediaType.PHOTO && it.mediaUrl.contains("extra_raw_photo_99.jpg") })
+        assertTrue(payload.posts.any { it.mediaType == MediaType.VIDEO && it.mediaUrl.contains("ExtraRawClip.1034.IRZXSOY") })
+    }
+
+    @Test
+    fun `discovers pinned story highlight IDs across nested publicProfileInfo, RSC chunks, and links regardless of snap count`() {
+        val html = """
+            <html><body>
+            <script id="__NEXT_DATA__" type="application/json">
+            {
+              "props": {
+                "pageProps": {
+                  "userProfile": {
+                    "publicProfileInfo": {
+                      "curatedHighlights": [
+                        {
+                          "storyId": {"value": "W7_VogueBall2026"},
+                          "storyTitle": {"value": "VOGUE Ball 2026"},
+                          "snapList": [
+                            {"snapId": "1", "snapUrls": {"mediaUrl": "https://cf-st.sc-cdn.net/d/v1.jpg"}},
+                            {"snapId": "2", "snapUrls": {"mediaUrl": "https://cf-st.sc-cdn.net/d/v2.jpg"}},
+                            {"snapId": "3", "snapUrls": {"mediaUrl": "https://cf-st.sc-cdn.net/d/v3.jpg"}},
+                            {"snapId": "4", "snapUrls": {"mediaUrl": "https://cf-st.sc-cdn.net/d/v4.jpg"}},
+                            {"snapId": "5", "snapUrls": {"mediaUrl": "https://cf-st.sc-cdn.net/d/v5.jpg"}},
+                            {"snapId": "6", "snapUrls": {"mediaUrl": "https://cf-st.sc-cdn.net/d/v6.jpg"}}
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+            </script>
+            <script>self.__next_f.push([1,"{\"savedStories\":[{\"highlightId\":\"W7_ElBentElAnida\"}]}"])</script>
+            <a href="https://www.snapchat.com/@rahmariad/highlight/W7_LahaBlooms2026">LAHA</a>
+            </body></html>
+        """.trimIndent()
+
+        val ids = repo.extractHighlightIds(html)
+        assertTrue(ids.contains("W7_VogueBall2026"))
+        assertTrue(ids.contains("W7_ElBentElAnida"))
+        assertTrue(ids.contains("W7_LahaBlooms2026"))
+    }
+}

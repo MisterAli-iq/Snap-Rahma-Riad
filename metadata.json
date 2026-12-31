@@ -1,0 +1,6 @@
+{
+  "name": "ستوريات رحمة رياض",
+  "description": "تطبيق مخصص لعرض وتنزيل ودمج ستوريات رحمة رياض على سناب شات بجودة عالية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
