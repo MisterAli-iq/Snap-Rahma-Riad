@@ -101,11 +101,10 @@ fun SharedPostPreviewDialog(
     state: SharedPostDialogState,
     savedIds: Set<String>,
     imageLoader: ImageLoader,
-    hideVideoWatermark: Boolean = true,
-    onToggleHideVideoWatermark: () -> Unit = {},
     onDismiss: () -> Unit,
     onRetry: () -> Unit,
     onDownloadItem: (StoryItem) -> Unit,
+    onDownloadAll: (List<StoryItem>) -> Unit = {},
     onViewAuthorAccount: (String) -> Unit,
 ) {
     if (state is SharedPostDialogState.Hidden) return
@@ -146,10 +145,9 @@ fun SharedPostPreviewDialog(
                         payload = state.payload,
                         savedIds = savedIds,
                         imageLoader = imageLoader,
-                        hideVideoWatermark = hideVideoWatermark,
-                        onToggleHideVideoWatermark = onToggleHideVideoWatermark,
                         onDismiss = onDismiss,
                         onDownloadItem = onDownloadItem,
+                        onDownloadAll = onDownloadAll,
                         onViewAuthorAccount = onViewAuthorAccount,
                     )
                 }
@@ -310,10 +308,9 @@ private fun SharedPostLoadedBody(
     payload: com.example.data.SharedPostPayload,
     savedIds: Set<String>,
     imageLoader: ImageLoader,
-    hideVideoWatermark: Boolean,
-    onToggleHideVideoWatermark: () -> Unit,
     onDismiss: () -> Unit,
     onDownloadItem: (StoryItem) -> Unit,
+    onDownloadAll: (List<StoryItem>) -> Unit,
     onViewAuthorAccount: (String) -> Unit,
 ) {
     val items = payload.items
@@ -359,12 +356,17 @@ private fun SharedPostLoadedBody(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = stringResource(R.string.shared_post_title),
+                        text = if (payload.isStory) {
+                            stringResource(R.string.shared_story_title)
+                        } else {
+                            stringResource(R.string.shared_post_title)
+                        },
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val relTime = TimeFormatter.formatRelativeArabic(activeItem.timestampSec)
                     val subtitle = buildString {
                         append(
                             if (activeItem.mediaType == MediaType.VIDEO) {
@@ -373,6 +375,9 @@ private fun SharedPostLoadedBody(
                                 stringResource(R.string.label_photo)
                             }
                         )
+                        if (relTime.isNotBlank()) {
+                            append(" • $relTime")
+                        }
                         if (items.size > 1) {
                             append(" • ${pagerState.currentPage + 1} / ${items.size}")
                         }
@@ -418,8 +423,6 @@ private fun SharedPostLoadedBody(
                         mediaUrl = item.mediaUrl,
                         isCurrent = isCurrent,
                         isMuted = isMuted,
-                        hideWatermark = hideVideoWatermark,
-                        onToggleHideWatermark = onToggleHideVideoWatermark,
                         onToggleMute = { isMuted = !isMuted },
                     )
                 } else {
@@ -465,6 +468,33 @@ private fun SharedPostLoadedBody(
             )
         }
 
+        // One-tap Download All button when a shared `/t/` story link contains multiple snaps
+        if (items.size > 1) {
+            OutlinedButton(
+                onClick = { onDownloadAll(items) },
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, SpotlightGold.copy(alpha = 0.55f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("shared_post_download_all_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Download,
+                    contentDescription = null,
+                    tint = SpotlightGold,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = stringResource(R.string.action_download_all_shared, items.size),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = SpotlightGold,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
         // Optional: Browse shared post author temporarily
         val author = payload.authorUsername?.takeIf { it.isNotBlank() }
         if (author != null) {
@@ -502,8 +532,6 @@ private fun SharedPostVideoPlayer(
     mediaUrl: String,
     isCurrent: Boolean,
     isMuted: Boolean,
-    hideWatermark: Boolean,
-    onToggleHideWatermark: () -> Unit,
     onToggleMute: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -549,8 +577,6 @@ private fun SharedPostVideoPlayer(
         }
     }
 
-    val videoScale = if (hideWatermark) VideoWatermarkCleaner.LIVE_PREVIEW_SCALE else 1f
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -575,12 +601,7 @@ private fun SharedPostVideoPlayer(
                     view.player = exoPlayer
                 }
             },
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer(
-                    scaleX = videoScale,
-                    scaleY = videoScale,
-                ),
+            modifier = Modifier.fillMaxSize(),
         )
 
         if (isBuffering) {
@@ -611,30 +632,13 @@ private fun SharedPostVideoPlayer(
             }
         }
 
-        // Bottom-end controls: Watermark Hide + Play/Pause + Mute
+        // Bottom-end controls: Play/Pause + Mute
         Row(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(10.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Surface(
-                shape = CircleShape,
-                color = ObsidianCard.copy(alpha = 0.78f),
-            ) {
-                IconButton(
-                    onClick = onToggleHideWatermark,
-                    modifier = Modifier.testTag("shared_post_watermark_toggle"),
-                ) {
-                    Icon(
-                        imageVector = if (hideWatermark) Icons.Rounded.AutoFixHigh else Icons.Rounded.CropFree,
-                        contentDescription = stringResource(R.string.cd_toggle_watermark_hide),
-                        tint = if (hideWatermark) SpotlightGold else Color.White,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-            }
-
             Surface(
                 shape = CircleShape,
                 color = ObsidianCard.copy(alpha = 0.78f),

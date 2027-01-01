@@ -43,8 +43,8 @@
 
     <string name="switcher_title">تغيير يوزر السناب شات</string>
     <string name="switcher_subtitle">التبديل المؤقت يعود تلقائياً إلى @rahmariad عند الخروج ما لم تقم بتثبيت الحساب</string>
-    <string name="switcher_username_label">يوزر سناب شات أو رابط الحساب</string>
-    <string name="switcher_username_placeholder">مثال: username أو رابط ملف شخصي</string>
+    <string name="switcher_username_label">يوزر سناب شات أو رابط حساب/ستوري</string>
+    <string name="switcher_username_placeholder">مثال: username أو https://snapchat.com/t/...</string>
     <string name="switcher_custom_name_label">اسم مخصص (اختياري)</string>
     <string name="switcher_custom_name_placeholder">مثال: حساب صديقي</string>
     <string name="switcher_default_badge">الحساب الافتراضي</string>
@@ -60,7 +60,9 @@
     <string name="rename_dialog_title">تسمية وحفظ الحساب</string>
 
     <string name="shared_post_title">منشور مشارَك</string>
-    <string name="shared_post_loading">جاري استخراج الفيديو أو الصورة من رابط سناب شات…</string>
+    <string name="shared_story_title">ستوري مشارَك</string>
+    <string name="action_download_all_shared">تنزيل كل الستوريات (%1$d)</string>
+    <string name="shared_post_loading">جاري استخراج الستوري أو الفيديو من رابط سناب شات…</string>
     <string name="shared_post_downloaded">تم التنزيل في المعرض</string>
 
     <string name="filter_all">الكل</string>
@@ -83,7 +85,7 @@
     <string name="action_browse_posts">تصفح المنشورات (%1$d)</string>
     <string name="action_browse_stories">تصفح الستوريات (%1$d)</string>
     <string name="developer_rights_badge">✪Mister Ali</string>
-    <string name="developer_rights_footer">جميع الحقوق محفوظة • ✪Mister Ali</string>
+    <string name="developer_rights_footer">جميع الحقوق محفوظة • تطوير ✪Mister Ali</string>
 
     <string name="label_video">فيديو</string>
     <string name="label_photo">صورة</string>
@@ -100,6 +102,8 @@
     <string name="state_empty_all_title">لا توجد صور أو فيديوهات متاحة حالياً</string>
     <string name="state_empty_all_subtitle">لم يتم العثور على صور أو فيديوهات أو قصص عامة على الحساب (@%1$s) حالياً. اسحب للأسفل للتحديث والمحاولة مجدداً.</string>
     <string name="state_empty_title">لا توجد قصص نشطة حالياً</string>
+    <string name="state_checking_active_stories">جاري فحص القصص النشطة لـ @%1$s عبر المحرك المتقدم…</string>
+    <string name="action_deep_check_active_stories">فحص عميق للقصص النشطة</string>
     <string name="state_empty_subtitle">قد لا توجد قصص نشطة منشورة خلال آخر 24 ساعة على الحساب (@%1$s). يمكنك تصفح القصص المثبتة أو المنشورات أو السحب للأسفل للتحديث.</string>
     <string name="state_empty_pinned_title">لا توجد قصص مثبتة حالياً</string>
     <string name="state_empty_pinned_subtitle">لم يتم العثور على قصص مثبتة (هايلايت) عامة على الحساب (@%1$s) حالياً. يمكنك تصفح القصص النشطة أو المنشورات.</string>
@@ -157,4 +161,54 @@
     <string name="settings_auto_check_updates_subtitle">فحص هادئ في الخلفية كل 30 دقيقة عند فتح التطبيق</string>
     <string name="action_expand">توسيع</string>
     <string name="action_collapse">طي</string>
+
+    <string name="settings_web_session_title">جلسة سناب ويب (القصص النشطة)</string>
+    <string name="settings_web_session_subtitle">ربط جلستك في سناب ويب لجلب القصص النشطة والفيديوهات والصور مباشرة</string>
+    <string name="settings_web_session_status_connected">متصل</string>
+    <string name="settings_web_session_status_disconnected">غير متصل</string>
+    <string name="action_open_web_session">فتح جلسة سناب ويب</string>
+    <string name="action_clear_web_session">مسح الجلسة</string>
+    <string name="action_open_interactive_web_session">جلب عبر متصفح سناب التفاعلي</string>
+    <string name="web_session_title">متصفح سناب التفاعلي</string>
+    <string name="web_session_tab_profile">الحساب</string>
+    <string name="web_session_tab_stories">القصص النشطة</string>
+    <string name="web_session_tab_login">تسجيل الدخول</string>
+    <string name="web_session_hint">افتح الستوري أو أي فيديو/صورة أو سجّل دخولك ليتم الالتقاط تلقائياً بدون علامة مائية.</string>
+    <string name="web_session_captured_ready">تم رصد بيانات الحساب، اضغط للاستيراد أو افتح الستوري لالتقاط المقاطع.</string>
+    <string name="web_session_captured_media_breakdown">تم التقاط %1$d فيديو و %2$d صورة جاهزة للاستيراد بدون علامة مائية</string>
+    <string name="action_web_session_import_count">استيراد وعرض الآن (%1$d)</string>
+    <string name="action_web_session_save_and_refresh">حفظ الجلسة وتحديث القصص</string>
+    <string name="web_session_renderer_recovered_title">تمت استعادة محرك المتصفح بأمان</string>
+    <string name="web_session_renderer_recovered_subtitle">اضغط إعادة المحاولة لإعادة تحميل الصفحة بدون التأثير على التطبيق.</string>
+
+    <string name="action_web_session_top">جلسة سناب ويب</string>
+
+    <string name="settings_download_location_title">مكان حفظ التنزيلات</string>
+    <string name="download_location_gallery_title">المعرض الافتراضي</string>
+    <string name="download_location_gallery_subtitle">Movies &amp; Pictures / RahmaRiadStories</string>
+    <string name="download_location_downloads_title">مجلد التنزيلات (Downloads)</string>
+    <string name="download_location_downloads_subtitle">Downloads / RahmaRiadStories</string>
+    <string name="download_location_dcim_title">مجلد الكاميرا (DCIM)</string>
+    <string name="download_location_dcim_subtitle">DCIM / RahmaRiadStories</string>
+    <string name="download_location_custom_title">المجلد المخصص المختار</string>
+    <string name="action_pick_custom_folder">اختيار مجلد مخصص من الجهاز</string>
+
+    <string name="settings_usage_guide_title">تعليمات الاستخدام</string>
+    <string name="settings_usage_guide_subtitle">عرض دليل الاستخدام السريع ومزايا التطبيق</string>
+    <string name="settings_developer_rights_title">تطوير وتصميم ✪Mister Ali</string>
+    <string name="settings_developer_rights_subtitle">جميع الحقوق محفوظة لتطبيق ستوريات رحمة رياض • ✪Mister Ali</string>
+    <string name="settings_developer_version_line">الإصدار الحالي: v%1$s (البناء %2$d)</string>
+
+    <string name="onboarding_title">مرحباً بك في ستوريات رحمة رياض</string>
+    <string name="onboarding_subtitle">دليل سريع لأهم المزايا وطريقة الاستخدام</string>
+    <string name="onboarding_developer_credit">تطوير ✪Mister Ali • v%1$s</string>
+    <string name="onboarding_step_web_title">جلب القصص النشطة عبر جلسة سناب ويب</string>
+    <string name="onboarding_step_web_body">اضغط على أيقونة الكرة الأرضية في الأعلى بجانب تغيير الحساب، ثم افتح تبويب "القصص النشطة" واضغط "استيراد وعرض الآن" لتُضاف مباشرة إلى القصص النشطة وتبقى حتى انتهاء مدتها (24 ساعة).</string>
+    <string name="onboarding_step_select_title">التحديد المتعدد والدمج والتنزيل</string>
+    <string name="onboarding_step_select_body">اضغط مطوّلاً على أي صورة أو فيديو لتفعيل وضع التحديد، ثم اختر عدة مقاطع لتنزيلها دفعة واحدة أو دمج الفيديوهات في فيديو واحد بجودة عالية.</string>
+    <string name="onboarding_step_accounts_title">تبديل الحسابات وروابط سناب المباشرة</string>
+    <string name="onboarding_step_accounts_body">استخدم زر تغيير الحساب في الأعلى لتصفح أي يوزر سناب شات أو لصق رابط ستوري مباشر (/t/...) وتثبيت حسابك المفضّل.</string>
+    <string name="onboarding_step_folder_title">اختيار مكان حفظ التنزيلات</string>
+    <string name="onboarding_step_folder_body">من قائمة الإعدادات يمكنك اختيار مجلد حفظ التنزيلات المفضّل لديك (المعرض، التنزيلات، DCIM أو أي مجلد مخصص على جهازك).</string>
+    <string name="onboarding_cta_start">فهمت، ابدأ الاستخدام</string>
 </resources>

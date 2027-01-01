@@ -24,8 +24,8 @@ class StoryCacheStore(private val context: Context) {
             if (!file.exists() || file.length() <= 2L) return@withContext null
             val root = JSONObject(file.readText())
             val savedAtMs = root.optLong("savedAtMs", 0L)
-            val nowMs = System.currentTimeMillis()
-            val activeStoriesExpired = savedAtMs > 0L && (nowMs - savedAtMs) > ACTIVE_STORIES_TTL_MS
+            val nowSec = System.currentTimeMillis() / 1000L
+            val savedAtSec = if (savedAtMs > 0L) savedAtMs / 1000L else nowSec
 
             val profileJson = root.optJSONObject("profile")
             val defaultName = if (username.equals(ArtistProfile.RAHMA_USERNAME, ignoreCase = true)) {
@@ -47,17 +47,24 @@ class StoryCacheStore(private val context: Context) {
                 ArtistProfile.forUsername(username)
             }
 
-            val activeStories = if (activeStoriesExpired) {
-                emptyList()
-            } else {
-                parseItems(root.optJSONArray("stories"), ContentSection.STORIES, StorySubSection.ACTIVE)
-            }
+            val activeStories = parseItems(
+                array = root.optJSONArray("stories"),
+                fallbackSection = ContentSection.STORIES,
+                fallbackSubSection = StorySubSection.ACTIVE,
+                savedAtSec = savedAtSec,
+            ).filterNot { it.isActiveStoryExpired(nowSec) }
             val pinnedStories = parseItems(
-                root.optJSONArray("pinnedStories"),
-                ContentSection.STORIES,
-                StorySubSection.PINNED,
+                array = root.optJSONArray("pinnedStories"),
+                fallbackSection = ContentSection.STORIES,
+                fallbackSubSection = StorySubSection.PINNED,
+                savedAtSec = savedAtSec,
             )
-            val posts = parseItems(root.optJSONArray("posts"), ContentSection.POSTS, StorySubSection.ACTIVE)
+            val posts = parseItems(
+                array = root.optJSONArray("posts"),
+                fallbackSection = ContentSection.POSTS,
+                fallbackSubSection = StorySubSection.ACTIVE,
+                savedAtSec = savedAtSec,
+            )
 
             if (activeStories.isEmpty() && pinnedStories.isEmpty() && posts.isEmpty() && profile.avatarUrl == null) {
                 null
@@ -77,7 +84,13 @@ class StoryCacheStore(private val context: Context) {
         payload: StoriesPayload,
     ) = withContext(Dispatchers.IO) {
         runCatching {
-            if (payload.stories.isEmpty() && payload.pinnedStories.isEmpty() && payload.posts.isEmpty()) {
+            val nowSec = System.currentTimeMillis() / 1000L
+            val unexpiredStories = payload.stories
+                .filterNot { it.isActiveStoryExpired(nowSec) }
+                .map { item ->
+                    item.copy(expiresAtSec = item.resolvedActiveStoryExpirySec(nowSec))
+                }
+            if (unexpiredStories.isEmpty() && payload.pinnedStories.isEmpty() && payload.posts.isEmpty()) {
                 return@withContext
             }
             val targetFile = cacheFileFor(username)
@@ -94,7 +107,7 @@ class StoryCacheStore(private val context: Context) {
                         put("subscriberCount", payload.profile.subscriberCount.orEmpty())
                     }
                 )
-                put("stories", encodeItems(payload.stories))
+                put("stories", encodeItems(unexpiredStories))
                 put("pinnedStories", encodeItems(payload.pinnedStories))
                 put("posts", encodeItems(payload.posts))
             }
@@ -123,6 +136,7 @@ class StoryCacheStore(private val context: Context) {
                     put("storySubSection", item.storySubSection.name)
                     put("title", item.title.orEmpty())
                     put("viewCount", item.viewCount)
+                    put("expiresAtSec", item.expiresAtSec)
                 }
             )
         }
@@ -133,6 +147,7 @@ class StoryCacheStore(private val context: Context) {
         array: JSONArray?,
         fallbackSection: ContentSection,
         fallbackSubSection: StorySubSection,
+        savedAtSec: Long,
     ): List<StoryItem> {
         if (array == null) return emptyList()
         val list = ArrayList<StoryItem>(array.length())
@@ -150,6 +165,14 @@ class StoryCacheStore(private val context: Context) {
                 StorySubSection.valueOf(obj.optString("storySubSection"))
             }.getOrDefault(fallbackSubSection)
             val duration = obj.optInt("durationSec", -1).takeIf { it > 0 }
+            val timestampSec = obj.optLong("timestampSec", 0L)
+            val rawExpiresAt = obj.optLong("expiresAtSec", 0L)
+            val resolvedExpiresAt = when {
+                section != ContentSection.STORIES || subSection != StorySubSection.ACTIVE -> 0L
+                rawExpiresAt > 0L -> rawExpiresAt
+                timestampSec > 0L -> timestampSec + StoryItem.ACTIVE_STORY_LIFETIME_SEC
+                else -> savedAtSec + StoryItem.ACTIVE_STORY_LIFETIME_SEC
+            }
 
             list.add(
                 StoryItem(
@@ -158,19 +181,16 @@ class StoryCacheStore(private val context: Context) {
                     mediaUrl = url,
                     thumbnailUrl = thumb,
                     mediaType = mediaType,
-                    timestampSec = obj.optLong("timestampSec", 0L),
+                    timestampSec = timestampSec,
                     durationSec = duration,
                     section = section,
                     storySubSection = subSection,
                     title = obj.optString("title").takeIf { it.isNotBlank() },
                     viewCount = obj.optLong("viewCount", 0L).coerceAtLeast(0L),
+                    expiresAtSec = resolvedExpiresAt,
                 )
             )
         }
         return list
-    }
-
-    companion object {
-        private const val ACTIVE_STORIES_TTL_MS = 6L * 60L * 60L * 1000L // 6 hours
     }
 }

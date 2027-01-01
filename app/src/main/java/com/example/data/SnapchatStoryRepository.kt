@@ -14,12 +14,15 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
+import java.net.URI
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class SnapchatStoryRepository(
     private val context: Context? = null,
@@ -30,6 +33,12 @@ class SnapchatStoryRepository(
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(14, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
+        .build()
+
+    private val headTimestampClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(2500, TimeUnit.MILLISECONDS)
+        .writeTimeout(2500, TimeUnit.MILLISECONDS)
         .build()
 
     private data class EndpointRequest(
@@ -54,25 +63,31 @@ class SnapchatStoryRepository(
      */
     suspend fun fetchAccountContent(
         username: String = ArtistProfile.RAHMA_USERNAME,
+        extraSourceUrl: String? = null,
     ): Result<StoriesPayload> = withContext(Dispatchers.IO) {
         val targetUsername = username.trim().removePrefix("@").lowercase(Locale.US)
             .ifBlank { ArtistProfile.RAHMA_USERNAME }
 
         val cleanAddUrl = "https://www.snapchat.com/add/$targetUsername"
+        val profileShareUrl = ArtistProfile.profileUrlFor(targetUsername)
         val atUrl = "https://www.snapchat.com/@$targetUsername"
         val storySubdomainUrl = "https://story.snapchat.com/s/$targetUsername"
+        val storyAtSubdomainUrl = "https://story.snapchat.com/@$targetUsername"
         val storiesPathUrl = "https://www.snapchat.com/stories/$targetUsername"
 
-        val primaryRequests = listOf(
-            EndpointRequest(cleanAddUrl, DESKTOP_CHROME_UA),
-            EndpointRequest(cleanAddUrl, IOS_SAFARI_UA),
-            EndpointRequest(atUrl, DESKTOP_CHROME_UA),
-            EndpointRequest(atUrl, MOBILE_CHROME_UA),
-            EndpointRequest("$atUrl/highlights", DESKTOP_CHROME_UA),
-            EndpointRequest(storySubdomainUrl, MOBILE_CHROME_UA, isDedicatedStoryPage = true),
-            EndpointRequest(storiesPathUrl, MOBILE_CHROME_UA, isDedicatedStoryPage = true),
-            EndpointRequest("$atUrl/story", MOBILE_CHROME_UA, isDedicatedStoryPage = true),
-        )
+        val primaryRequests = buildList {
+            if (!extraSourceUrl.isNullOrBlank() && extraSourceUrl.startsWith("http", ignoreCase = true)) {
+                val isExtraStory = SnapchatLinkParser.isStoryLikeUrl(extraSourceUrl)
+                add(EndpointRequest(extraSourceUrl, DESKTOP_CHROME_UA, isDedicatedStoryPage = isExtraStory))
+                add(EndpointRequest(extraSourceUrl, FIREFOX_DESKTOP_UA, isDedicatedStoryPage = isExtraStory))
+            }
+            add(EndpointRequest(cleanAddUrl, DESKTOP_CHROME_UA))
+            add(EndpointRequest(atUrl, FIREFOX_DESKTOP_UA))
+            add(EndpointRequest(storySubdomainUrl, DESKTOP_CHROME_UA, isDedicatedStoryPage = false))
+            if (profileShareUrl != cleanAddUrl && profileShareUrl != extraSourceUrl) {
+                add(EndpointRequest(profileShareUrl, MOBILE_CHROME_UA))
+            }
+        }
 
         var lastError: Throwable? = null
         var bestProfile = ArtistProfile.forUsername(targetUsername)
@@ -111,7 +126,7 @@ class SnapchatStoryRepository(
             }
         }
 
-        // Batch 1: Fire ALL primary profile, highlights, and active story endpoints in parallel
+        // Phase 1: Clean, WAF-friendly primary profile & story requests (avoids 20+ burst rate limiting)
         val batch1Results = coroutineScope {
             primaryRequests.map { req ->
                 async(Dispatchers.IO) {
@@ -141,44 +156,66 @@ class SnapchatStoryRepository(
             )
         }
 
-        // Batch 1.5: ALWAYS run Next.js _next/data JSON & alternate SSR hydration routes so nothing is skipped
-        run {
-            val hydrationFallbacks = mutableListOf(
-                EndpointRequest("$cleanAddUrl?locale=en-US", GOOGLEBOT_UA),
-                EndpointRequest(storySubdomainUrl, IOS_SAFARI_UA, isDedicatedStoryPage = true),
-            )
-            discoveredBuildIds.firstOrNull()?.let { buildId ->
-                hydrationFallbacks.add(
-                    EndpointRequest(
-                        url = "https://www.snapchat.com/_next/data/$buildId/add/$targetUsername.json",
-                        userAgent = DESKTOP_CHROME_UA,
-                        acceptJson = true,
+        // Phase 2: Targeted hydration & dedicated story routes (only fire what is still needed)
+        val hydrationFallbacks = buildList {
+            if (collectedActiveStories.isEmpty()) {
+                add(EndpointRequest("$atUrl/story", FIREFOX_DESKTOP_UA, isDedicatedStoryPage = false))
+                add(EndpointRequest(storyAtSubdomainUrl, DESKTOP_CHROME_UA, isDedicatedStoryPage = false))
+                add(EndpointRequest(storiesPathUrl, MOBILE_CHROME_UA, isDedicatedStoryPage = false))
+                discoveredBuildIds.firstOrNull()?.let { buildId ->
+                    add(
+                        EndpointRequest(
+                            url = "https://www.snapchat.com/_next/data/$buildId/@$targetUsername/story.json",
+                            userAgent = DESKTOP_CHROME_UA,
+                            isDedicatedStoryPage = false,
+                            acceptJson = true,
+                        )
                     )
-                )
-                hydrationFallbacks.add(
-                    EndpointRequest(
-                        url = "https://www.snapchat.com/_next/data/$buildId/@$targetUsername.json",
-                        userAgent = DESKTOP_CHROME_UA,
-                        acceptJson = true,
+                    add(
+                        EndpointRequest(
+                            url = "https://story.snapchat.com/_next/data/$buildId/s/$targetUsername.json",
+                            userAgent = DESKTOP_CHROME_UA,
+                            isDedicatedStoryPage = false,
+                            acceptJson = true,
+                        )
                     )
-                )
-                hydrationFallbacks.add(
-                    EndpointRequest(
-                        url = "https://www.snapchat.com/_next/data/$buildId/@$targetUsername/highlights.json",
-                        userAgent = DESKTOP_CHROME_UA,
-                        acceptJson = true,
-                    )
-                )
-                hydrationFallbacks.add(
-                    EndpointRequest(
-                        url = "https://story.snapchat.com/_next/data/$buildId/s/$targetUsername.json",
-                        userAgent = MOBILE_CHROME_UA,
-                        isDedicatedStoryPage = true,
-                        acceptJson = true,
-                    )
-                )
+                }
             }
+            if (collectedPinnedStories.isEmpty() && discoveredHighlightIds.isEmpty()) {
+                add(EndpointRequest("$atUrl/highlights", DESKTOP_CHROME_UA))
+                discoveredBuildIds.firstOrNull()?.let { buildId ->
+                    add(
+                        EndpointRequest(
+                            url = "https://www.snapchat.com/_next/data/$buildId/@$targetUsername/highlights.json",
+                            userAgent = DESKTOP_CHROME_UA,
+                            acceptJson = true,
+                        )
+                    )
+                }
+            }
+            if (collectedActiveStories.isEmpty() && collectedPinnedStories.isEmpty() && collectedPosts.isEmpty()) {
+                add(EndpointRequest(cleanAddUrl, IOS_SAFARI_UA))
+                add(EndpointRequest("$cleanAddUrl?locale=en-US", GOOGLEBOT_UA))
+                discoveredBuildIds.firstOrNull()?.let { buildId ->
+                    add(
+                        EndpointRequest(
+                            url = "https://www.snapchat.com/_next/data/$buildId/add/$targetUsername.json",
+                            userAgent = DESKTOP_CHROME_UA,
+                            acceptJson = true,
+                        )
+                    )
+                    add(
+                        EndpointRequest(
+                            url = "https://www.snapchat.com/_next/data/$buildId/@$targetUsername.json",
+                            userAgent = DESKTOP_CHROME_UA,
+                            acceptJson = true,
+                        )
+                    )
+                }
+            }
+        }
 
+        if (hydrationFallbacks.isNotEmpty()) {
             val hydrationResults = coroutineScope {
                 hydrationFallbacks.map { req ->
                     async(Dispatchers.IO) {
@@ -211,11 +248,11 @@ class SnapchatStoryRepository(
             }
         }
 
-        // Batch 2: Expand ALL discovered Highlight / Saved Story albums ("أبرز القصص") in parallel chunks
+        // Phase 3: Expand discovered Highlight / Saved Story albums ("أبرز القصص") in polite chunks of 5
         if (discoveredHighlightIds.isNotEmpty()) {
             val buildId = discoveredBuildIds.firstOrNull()
             val allHighlights = discoveredHighlightIds.take(60)
-            for (chunk in allHighlights.chunked(10)) {
+            for (chunk in allHighlights.chunked(5)) {
                 val highlightResults = coroutineScope {
                     chunk.map { highlightId ->
                         async(Dispatchers.IO) {
@@ -243,7 +280,7 @@ class SnapchatStoryRepository(
         if (collectedActiveStories.isEmpty() && collectedPinnedStories.isEmpty() && collectedPosts.isEmpty()) {
             val fallbackRequests = listOf(
                 EndpointRequest(ArtistProfile.profileUrlFor(targetUsername), MOBILE_CHROME_UA),
-                EndpointRequest(storiesPathUrl, DESKTOP_CHROME_UA, isDedicatedStoryPage = true),
+                EndpointRequest(storiesPathUrl, DESKTOP_CHROME_UA, isDedicatedStoryPage = false),
             )
             val batch3Results = coroutineScope {
                 fallbackRequests.map { req ->
@@ -295,14 +332,13 @@ class SnapchatStoryRepository(
             finalPosts.isNotEmpty() ||
             reachedRichProfile
         ) {
-            return@withContext Result.success(
-                StoriesPayload(
-                    profile = bestProfile,
-                    stories = finalActiveStories,
-                    pinnedStories = finalPinnedStories,
-                    posts = finalPosts,
-                )
+            val rawPayload = StoriesPayload(
+                profile = bestProfile,
+                stories = finalActiveStories,
+                pinnedStories = finalPinnedStories,
+                posts = finalPosts,
             )
+            return@withContext Result.success(enrichMissingTimestamps(rawPayload))
         }
 
         Result.failure(
@@ -311,30 +347,203 @@ class SnapchatStoryRepository(
     }
 
     /**
-     * Resolves short Snapchat share URLs (`t.snapchat.com/...` or `snapchat.com/t/...`)
-     * to their final destination URL so we can tell if it's a Profile or a Post/Spotlight/Highlight.
+     * Silent real-Chromium WebView fallback for fetching client-hydrated 24h Active Stories
+     * (`القصص النشطة`) when Snapchat omits `story.snapList` from anonymous HTTP SSR responses.
+     * Automatically skipped under JVM / Robolectric unit tests or when no Android Context is present.
      */
-    suspend fun resolveShortShareUrl(shortUrl: String): String = withContext(Dispatchers.IO) {
-        runCatching {
-            val req = Request.Builder()
-                .url(shortUrl)
-                .header("User-Agent", MOBILE_CHROME_UA)
-                .header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-                .header("Accept-Language", "ar-EG,ar;q=0.9,en-US;q=0.8")
-                .build()
-            fastMetadataClient.newCall(req).execute().use { response ->
-                response.request.url.toString()
+    suspend fun fetchActiveStoriesViaWebFallback(
+        username: String = ArtistProfile.RAHMA_USERNAME,
+    ): Result<StoriesPayload> {
+        val appContext = context?.applicationContext
+            ?: return Result.failure(IllegalStateException("لا يتوفر سياق Android لتشغيل محرك الجلب."))
+        val targetUsername = username.trim().removePrefix("@").lowercase(Locale.US)
+            .ifBlank { ArtistProfile.RAHMA_USERNAME }
+
+        return SnapchatWebStoryExtractor.extractActiveStories(
+            context = appContext,
+            username = targetUsername,
+            repository = this,
+        )
+    }
+
+    data class ResolvedShareLink(
+        val originalUrl: String,
+        val resolvedUrl: String,
+        val extractedPayload: StoriesPayload? = null,
+        val detectedUsername: String? = null,
+    )
+
+    /**
+     * Resolves short Snapchat share URLs (`t.snapchat.com/...` or `snapchat.com/t/...`)
+     * using BOTH Desktop and Mobile Chrome headers, checking HTTP redirects AND embedded HTML
+     * canonical / og:url / meta-refresh / JS redirects, while preserving any story media already
+     * returned in the destination page.
+     */
+    suspend fun resolveShortShareLink(shortUrl: String): ResolvedShareLink = withContext(Dispatchers.IO) {
+        val cleanShort = shortUrl.trim()
+        // Desktop Chrome + Desktop Firefox bypass mobile "Open in Snapchat" interstitials
+        val uas = listOf(DESKTOP_CHROME_UA, FIREFOX_DESKTOP_UA)
+
+        val attempts = coroutineScope {
+            uas.map { ua ->
+                async(Dispatchers.IO) {
+                    runCatching {
+                        val req = buildBrowserRequest(url = cleanShort, userAgent = ua, acceptJson = false)
+                        fastMetadataClient.newCall(req).execute().use { response ->
+                            val finalHttpUrl = response.request.url.toString()
+                            val body = runCatching { response.body?.string().orEmpty() }.getOrDefault("")
+                            Triple(finalHttpUrl, body, response.isSuccessful)
+                        }
+                    }.getOrNull()
+                }
+            }.awaitAll().filterNotNull()
+        }
+
+        var bestUrl = cleanShort
+        var bestHtml: String? = null
+        var bestPayload: StoriesPayload? = null
+        var detectedUsername: String? = null
+
+        for ((finalHttpUrl, body, _) in attempts) {
+            val htmlRedirect = extractRedirectOrCanonicalUrlFromHtml(body, finalHttpUrl)
+            val candidateUrl = when {
+                htmlRedirect != null && !isShortShareUrl(htmlRedirect) -> htmlRedirect
+                !isShortShareUrl(finalHttpUrl) -> finalHttpUrl
+                htmlRedirect != null -> htmlRedirect
+                else -> finalHttpUrl
             }
-        }.getOrDefault(shortUrl)
+
+            if (isShortShareUrl(bestUrl) && !isShortShareUrl(candidateUrl)) {
+                bestUrl = candidateUrl
+            } else if (bestUrl == cleanShort && candidateUrl != cleanShort) {
+                bestUrl = candidateUrl
+            }
+
+            if (detectedUsername.isNullOrBlank()) {
+                detectedUsername = SnapchatLinkParser.normalizeUsername(candidateUrl)
+                    ?: extractAuthorUsernameFromHtml(body)
+            }
+
+            if (body.isNotBlank()) {
+                val isStory = SnapchatLinkParser.isStoryLikeUrl(candidateUrl) ||
+                    SnapchatLinkParser.isStoryLikeUrl(cleanShort)
+                val parsed = parseHtmlDocument(
+                    html = body,
+                    targetUsername = detectedUsername ?: ArtistProfile.RAHMA_USERNAME,
+                    isDedicatedStoryPage = isStory,
+                )
+                if (parsed != null &&
+                    (parsed.stories.isNotEmpty() || parsed.pinnedStories.isNotEmpty() || parsed.posts.isNotEmpty())
+                ) {
+                    bestPayload = mergeStoriesPayload(bestPayload, parsed, detectedUsername ?: parsed.profile.username)
+                }
+                if (bestHtml == null || body.length > bestHtml.length) {
+                    bestHtml = body
+                }
+            }
+        }
+
+        // If the resolved URL is a concrete snapchat.com URL that differs from the short URL
+        // and we didn't get a rich payload yet, keep the resolved canonical URL for fetching.
+        ResolvedShareLink(
+            originalUrl = cleanShort,
+            resolvedUrl = bestUrl,
+            extractedPayload = bestPayload,
+            detectedUsername = detectedUsername ?: bestHtml?.let(::extractAuthorUsernameFromHtml),
+        )
+    }
+
+    suspend fun resolveShortShareUrl(shortUrl: String): String =
+        resolveShortShareLink(shortUrl).resolvedUrl
+
+    internal fun extractRedirectOrCanonicalUrlFromHtml(html: String, baseUrl: String): String? {
+        if (html.isBlank()) return null
+
+        val patterns = listOf(
+            // <link rel="canonical" href="https://www.snapchat.com/...">
+            Regex("""<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<link[^>]+href=["']([^"']+)["'][^>]+rel=["']canonical["']""", RegexOption.IGNORE_CASE),
+            // <meta property="og:url" content="https://www.snapchat.com/...">
+            Regex("""<meta[^>]+(?:property|name)=["']og:url["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']og:url["']""", RegexOption.IGNORE_CASE),
+            // <meta http-equiv="refresh" content="0;url=https://www.snapchat.com/...">
+            Regex("""<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"'\s;>]+)""", RegexOption.IGNORE_CASE),
+            // JS redirect: window.location.replace("https://...") / location.href = "https://..."
+            Regex("""(?:window\.)?location(?:\.href\s*=|\.(?:replace|assign)\s*\()\s*["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE),
+            // Embedded JSON canonical/share URL
+            Regex(""""(?:canonicalUrl|webUrl|shareUrl|deepLinkUrl)"\s*:\s*"(https?:\\?/\\?/[^"]*snapchat\.com[^"]*)"""", RegexOption.IGNORE_CASE),
+        )
+
+        for (regex in patterns) {
+            val raw = regex.find(html)?.groupValues?.getOrNull(1) ?: continue
+            val normalized = normalizeMediaUrl(raw)
+                ?.replace("&amp;", "&")
+                ?: continue
+            if (normalized.contains("snapchat.com", ignoreCase = true) &&
+                !normalized.equals(baseUrl, ignoreCase = true) &&
+                !normalized.endsWith("/snapchat.com", ignoreCase = true) &&
+                !normalized.endsWith("/snapchat.com/", ignoreCase = true)
+            ) {
+                return normalized
+            }
+        }
+        return null
+    }
+
+    private fun isShortShareUrl(url: String): Boolean {
+        return SnapchatLinkParser.parseUrl(url) is ParsedSnapchatInput.ShortShareLink
+    }
+
+    private fun mergeStoriesPayload(
+        existing: StoriesPayload?,
+        incoming: StoriesPayload,
+        targetUsername: String,
+    ): StoriesPayload {
+        if (existing == null) return incoming
+        val activeMap = LinkedHashMap<String, StoryItem>()
+        existing.stories.forEach { activeMap[it.mediaUrl] = it }
+        incoming.stories.forEach { item ->
+            val cur = activeMap[item.mediaUrl]
+            activeMap[item.mediaUrl] = if (cur == null) item else pickBetterItem(cur, item)
+        }
+        val activeUrls = activeMap.keys
+
+        val pinnedMap = LinkedHashMap<String, StoryItem>()
+        existing.pinnedStories.forEach { if (it.mediaUrl !in activeUrls) pinnedMap[it.mediaUrl] = it }
+        incoming.pinnedStories.forEach { item ->
+            if (item.mediaUrl !in activeUrls) {
+                val cur = pinnedMap[item.mediaUrl]
+                pinnedMap[item.mediaUrl] = if (cur == null) item else pickBetterItem(cur, item)
+            }
+        }
+        val allStoryUrls = activeUrls + pinnedMap.keys
+
+        val postMap = LinkedHashMap<String, StoryItem>()
+        existing.posts.forEach { if (it.mediaUrl !in allStoryUrls) postMap[it.mediaUrl] = it }
+        incoming.posts.forEach { item ->
+            if (item.mediaUrl !in allStoryUrls) {
+                val cur = postMap[item.mediaUrl]
+                postMap[item.mediaUrl] = if (cur == null) item else pickBetterItem(cur, item)
+            }
+        }
+
+        return StoriesPayload(
+            profile = mergeProfiles(existing.profile, incoming.profile, targetUsername),
+            stories = activeMap.values.toList(),
+            pinnedStories = pinnedMap.values.toList(),
+            posts = postMap.values.toList(),
+        )
     }
 
     /**
-     * Fetches and extracts video(s) and/or photo(s) from any shared Snapchat Post, Spotlight,
-     * Highlight, Story, or direct CDN URL so the user can preview and download immediately.
+     * Fetches and extracts video(s) and/or photo(s) from any shared Snapchat Story (`/t/...`, `/p/...`,
+     * `/s/...`, `/stories/...`, `story.snapchat.com`), Post, Spotlight, Highlight, or direct CDN URL.
+     * Automatically falls back to real Chromium WebView JS hydration if anonymous HTTP returns 0 items.
      */
     suspend fun fetchSharedPostMedia(
         rawUrl: String,
         hintUsername: String? = null,
+        preResolvedPayload: StoriesPayload? = null,
     ): Result<SharedPostPayload> = withContext(Dispatchers.IO) {
         val cleanUrl = rawUrl.trim()
         val lower = cleanUrl.lowercase(Locale.US)
@@ -360,44 +569,87 @@ class SnapchatStoryRepository(
         }
 
         val collected = LinkedHashMap<String, StoryItem>()
-        var detectedUsername = hintUsername
+        var detectedUsername = hintUsername ?: SnapchatLinkParser.normalizeUsername(cleanUrl)
         var detectedDisplayName: String? = null
         var lastError: Throwable? = null
+        var hasActiveStoryItems = false
+        val candidateUrls = LinkedHashSet<String>()
 
-        val requests = listOf(
-            cleanUrl to MOBILE_CHROME_UA,
-            cleanUrl to DESKTOP_CHROME_UA,
-        )
+        fun absorbPayload(payload: StoriesPayload) {
+            if (detectedDisplayName.isNullOrBlank() &&
+                payload.profile.displayName.isNotBlank() &&
+                payload.profile.displayName != "رحمة رياض" &&
+                !payload.profile.displayName.startsWith("@")
+            ) {
+                detectedDisplayName = payload.profile.displayName
+            }
+            if (payload.stories.isNotEmpty()) {
+                hasActiveStoryItems = true
+            }
+            (payload.stories + payload.pinnedStories + payload.posts).forEach { item ->
+                val existing = collected[item.mediaUrl]
+                collected[item.mediaUrl] = if (existing == null) item else pickBetterItem(existing, item)
+            }
+        }
+
+        if (preResolvedPayload != null) {
+            absorbPayload(preResolvedPayload)
+        }
+
+        // If given a short `/t/` or `t.snapchat.com` link directly, resolve it first to get the canonical story URL
+        if (isShortShareUrl(cleanUrl)) {
+            val resolved = resolveShortShareLink(cleanUrl)
+            if (detectedUsername.isNullOrBlank()) {
+                detectedUsername = resolved.detectedUsername
+            }
+            resolved.extractedPayload?.let(::absorbPayload)
+            candidateUrls.add(resolved.resolvedUrl)
+        }
+        candidateUrls.add(cleanUrl)
+
+        val isStoryContext = candidateUrls.any { SnapchatLinkParser.isStoryLikeUrl(it) }
+
+        val requests = buildList {
+            for (url in candidateUrls.take(2)) {
+                val isDedicated = SnapchatLinkParser.isStoryLikeUrl(url)
+                add(EndpointRequest(url, DESKTOP_CHROME_UA, isDedicatedStoryPage = isDedicated))
+                add(EndpointRequest(url, FIREFOX_DESKTOP_UA, isDedicatedStoryPage = isDedicated))
+                add(EndpointRequest(url, MOBILE_CHROME_UA, isDedicatedStoryPage = isDedicated))
+                add(EndpointRequest(url, IOS_SAFARI_UA, isDedicatedStoryPage = isDedicated))
+            }
+        }
 
         val responses = coroutineScope {
-            requests.map { (url, ua) ->
+            requests.map { req ->
                 async(Dispatchers.IO) {
-                    runCatching { downloadHtml(url, ua) }
+                    runCatching {
+                        val html = downloadHtml(req.url, req.userAgent)
+                        Triple(req, html, extractRedirectOrCanonicalUrlFromHtml(html, req.url))
+                    }
                 }
             }.awaitAll()
         }
 
+        val secondaryUrls = LinkedHashSet<String>()
         responses.forEach { result ->
             result.fold(
-                onSuccess = { html ->
-                    val parsed = parseHtmlDocument(html, detectedUsername ?: ArtistProfile.RAHMA_USERNAME)
-                    if (parsed != null) {
-                        if (detectedDisplayName.isNullOrBlank() &&
-                            parsed.profile.displayName.isNotBlank() &&
-                            parsed.profile.displayName != "رحمة رياض" &&
-                            !parsed.profile.displayName.startsWith("@")
-                        ) {
-                            detectedDisplayName = parsed.profile.displayName
-                        }
-                        if (detectedUsername.isNullOrBlank()) {
-                            detectedUsername = extractAuthorUsernameFromHtml(html)
-                        }
-                        (parsed.stories + parsed.pinnedStories + parsed.posts).forEach { item ->
-                            val existing = collected[item.mediaUrl]
-                            collected[item.mediaUrl] = if (existing == null) item else pickBetterItem(existing, item)
-                        }
+                onSuccess = { (req, html, redirectedUrl) ->
+                    if (!redirectedUrl.isNullOrBlank() && redirectedUrl !in candidateUrls) {
+                        secondaryUrls.add(redirectedUrl)
                     }
-                    parseOpenGraphMedia(html, ContentSection.POSTS, StorySubSection.ACTIVE).forEach { ogItem ->
+                    if (detectedUsername.isNullOrBlank()) {
+                        detectedUsername = extractAuthorUsernameFromHtml(html)
+                    }
+                    val parsed = parseHtmlDocument(
+                        html = html,
+                        targetUsername = detectedUsername ?: ArtistProfile.RAHMA_USERNAME,
+                        isDedicatedStoryPage = req.isDedicatedStoryPage,
+                    )
+                    if (parsed != null) {
+                        absorbPayload(parsed)
+                    }
+                    val ogSection = if (req.isDedicatedStoryPage) ContentSection.STORIES else ContentSection.POSTS
+                    parseOpenGraphMedia(html, ogSection, StorySubSection.ACTIVE).forEach { ogItem ->
                         collected.putIfAbsent(ogItem.mediaUrl, ogItem)
                     }
                 },
@@ -405,24 +657,83 @@ class SnapchatStoryRepository(
             )
         }
 
+        // Follow any newly discovered HTML canonical/meta redirect URLs if needed
+        if (collected.isEmpty() && secondaryUrls.isNotEmpty()) {
+            val secondaryResponses = coroutineScope {
+                secondaryUrls.take(2).flatMap { url ->
+                    val isDedicated = SnapchatLinkParser.isStoryLikeUrl(url)
+                    listOf(
+                        EndpointRequest(url, DESKTOP_CHROME_UA, isDedicatedStoryPage = isDedicated),
+                        EndpointRequest(url, MOBILE_CHROME_UA, isDedicatedStoryPage = isDedicated),
+                    )
+                }.map { req ->
+                    async(Dispatchers.IO) {
+                        runCatching { req to downloadHtml(req.url, req.userAgent) }
+                    }
+                }.awaitAll()
+            }
+            secondaryResponses.forEach { result ->
+                result.onSuccess { (req, html) ->
+                    if (detectedUsername.isNullOrBlank()) {
+                        detectedUsername = extractAuthorUsernameFromHtml(html)
+                    }
+                    parseHtmlDocument(
+                        html = html,
+                        targetUsername = detectedUsername ?: ArtistProfile.RAHMA_USERNAME,
+                        isDedicatedStoryPage = req.isDedicatedStoryPage,
+                    )?.let(::absorbPayload)
+                }
+            }
+        }
+
+        // Critical real-device fallback: if anonymous HTTP got a JS-only shell for `/t/...` or story links,
+        // hydrate the link through real Chromium WebView to capture XHR/fetch + __NEXT_DATA__ + CDN media!
+        if (collected.isEmpty()) {
+            val appContext = context?.applicationContext
+            if (appContext != null) {
+                val webUrls = (candidateUrls + secondaryUrls).toList()
+                val webResult = SnapchatWebStoryExtractor.extractFromUrls(
+                    context = appContext,
+                    urls = webUrls,
+                    usernameHint = detectedUsername ?: ArtistProfile.RAHMA_USERNAME,
+                    repository = this@SnapchatStoryRepository,
+                )
+                webResult.onSuccess { webPayload ->
+                    if (detectedUsername.isNullOrBlank() &&
+                        webPayload.profile.username.isNotBlank() &&
+                        webPayload.profile.username != ArtistProfile.RAHMA_USERNAME
+                    ) {
+                        detectedUsername = webPayload.profile.username
+                    }
+                    absorbPayload(webPayload)
+                }.onFailure { err ->
+                    if (lastError == null) lastError = err
+                }
+            }
+        }
+
+        val finalIsStory = isStoryContext || hasActiveStoryItems
+        val targetSection = if (finalIsStory) ContentSection.STORIES else ContentSection.POSTS
         val items = finalizeItems(
             items = collected.values.toList(),
-            section = ContentSection.POSTS,
+            section = targetSection,
             subSection = StorySubSection.ACTIVE,
             targetUsername = detectedUsername.orEmpty(),
         )
         if (items.isNotEmpty()) {
+            val enrichedItems = enrichItemListTimestamps(items)
             Result.success(
                 SharedPostPayload(
-                    sourceUrl = cleanUrl,
-                    items = items,
+                    sourceUrl = candidateUrls.firstOrNull() ?: cleanUrl,
+                    items = enrichedItems,
                     authorUsername = detectedUsername,
                     authorDisplayName = detectedDisplayName,
+                    isStory = finalIsStory,
                 )
             )
         } else {
             Result.failure(
-                lastError ?: IOException("تعذّر استخراج الفيديو أو الصورة من الرابط المشارَك.")
+                lastError ?: IOException("تعذّر استخراج الستوري أو الفيديو من الرابط. تأكد أن القصة لا تزال نشطة (خلال 24 ساعة) وعامة.")
             )
         }
     }
@@ -468,6 +779,11 @@ class SnapchatStoryRepository(
             """<meta[^>]+(?:property|name)=["'](?:og:image(?::secure_url|:url)?|twitter:image)["'][^>]+content=["']([^"']+)["']""",
             RegexOption.IGNORE_CASE,
         )
+        val dateMetaRegex = Regex(
+            """<meta[^>]+(?:property|name)=["'](?:article:published_time|og:updated_time|video:release_date|datePublished|uploadDate)["'][^>]+content=["']([^"']+)["']""",
+            RegexOption.IGNORE_CASE,
+        )
+        val ogTimestampSec = parseIsoTimestampSec(dateMetaRegex.find(html)?.groupValues?.getOrNull(1))
         val thumbUrl = imageMetaRegex.find(html)?.groupValues?.getOrNull(1)?.let(::normalizeMediaUrl)
 
         videoMetaRegex.findAll(html).forEachIndexed { idx, match ->
@@ -480,7 +796,7 @@ class SnapchatStoryRepository(
                         mediaUrl = url,
                         thumbnailUrl = thumbUrl ?: url,
                         mediaType = MediaType.VIDEO,
-                        timestampSec = 0L,
+                        timestampSec = ogTimestampSec,
                         section = targetSection,
                         storySubSection = targetSubSection,
                     )
@@ -495,7 +811,7 @@ class SnapchatStoryRepository(
                     mediaUrl = thumbUrl,
                     thumbnailUrl = thumbUrl,
                     mediaType = MediaType.PHOTO,
-                    timestampSec = 0L,
+                    timestampSec = ogTimestampSec,
                     section = targetSection,
                     storySubSection = targetSubSection,
                 )
@@ -505,7 +821,7 @@ class SnapchatStoryRepository(
     }
 
     /**
-     * Parses any live extraction capture (used in unit tests and supplemental extraction paths).
+     * Parses any live extraction capture (used in real WebView story hydration and unit tests).
      */
     fun parseLiveBrowserCapture(
         nextDataJson: String?,
@@ -513,48 +829,104 @@ class SnapchatStoryRepository(
         domMedia: List<DomMediaEntry>,
         sniffedMediaUrls: List<SniffedCdnUrl>,
         pageHtml: String?,
+        targetUsername: String = ArtistProfile.RAHMA_USERNAME,
+        isDedicatedStoryPage: Boolean = false,
+        forceCapturedMediaAsActiveStories: Boolean = false,
     ): StoriesPayload {
-        var profile = ArtistProfile()
+        var profile = ArtistProfile.forUsername(targetUsername)
         val activeStories = LinkedHashMap<String, StoryItem>()
         val pinnedStories = LinkedHashMap<String, StoryItem>()
         val posts = LinkedHashMap<String, StoryItem>()
+        val structuredPostUrls = HashSet<String>()
+        val treatCaptureAsActiveStory = isDedicatedStoryPage || forceCapturedMediaAsActiveStories
 
-        fun absorb(payload: StoriesPayload?) {
+        fun absorb(payload: StoriesPayload?, isStructuredSource: Boolean = false) {
             if (payload == null) return
-            profile = mergeProfiles(profile, payload.profile)
-            payload.stories.forEach { activeStories.putIfAbsent(it.mediaUrl, it) }
+            profile = mergeProfiles(profile, payload.profile, targetUsername)
+            payload.stories.forEach { item ->
+                val existing = activeStories[item.mediaUrl]
+                activeStories[item.mediaUrl] = if (existing == null) item else pickBetterItem(existing, item)
+            }
             payload.pinnedStories.forEach { item ->
                 if (!activeStories.containsKey(item.mediaUrl)) {
-                    pinnedStories.putIfAbsent(item.mediaUrl, item)
+                    val existing = pinnedStories[item.mediaUrl]
+                    pinnedStories[item.mediaUrl] = if (existing == null) item else pickBetterItem(existing, item)
                 }
             }
             payload.posts.forEach { item ->
                 if (!activeStories.containsKey(item.mediaUrl) && !pinnedStories.containsKey(item.mediaUrl)) {
-                    posts.putIfAbsent(item.mediaUrl, item)
+                    val existing = posts[item.mediaUrl]
+                    posts[item.mediaUrl] = if (existing == null) item else pickBetterItem(existing, item)
+                    if (isStructuredSource) {
+                        structuredPostUrls += item.mediaUrl
+                    }
                 }
             }
         }
 
         if (!nextDataJson.isNullOrBlank()) {
-            runCatching { parseNextData(nextDataJson) }.onSuccess { absorb(it) }
+            runCatching { parseNextData(nextDataJson, targetUsername) }.onSuccess {
+                absorb(it, isStructuredSource = true)
+            }
         }
 
         for (chunk in capturedChunks) {
             val unescaped = unescapeEmbeddedJson(chunk)
-            absorb(parseLooseTextForStoriesAndPosts(unescaped, profile))
+            absorb(
+                parseLooseTextForStoriesAndPosts(
+                    text = unescaped,
+                    fallbackProfile = profile,
+                    isDedicatedStoryPage = treatCaptureAsActiveStory,
+                )
+            )
         }
 
         if (!pageHtml.isNullOrBlank()) {
-            absorb(parseHtmlDocument(pageHtml))
+            absorb(
+                parseHtmlDocument(
+                    html = pageHtml,
+                    targetUsername = targetUsername,
+                    isDedicatedStoryPage = treatCaptureAsActiveStory,
+                )
+            )
         }
+
+        val captureBaseSec = System.currentTimeMillis() / 1000L
 
         domMedia.forEachIndexed { idx, entry ->
             val cleanUrl = normalizeMediaUrl(entry.mediaUrl) ?: return@forEachIndexed
             if (isIgnoredAssetUrl(cleanUrl)) return@forEachIndexed
-            if (activeStories.containsKey(cleanUrl) ||
-                pinnedStories.containsKey(cleanUrl) ||
-                posts.containsKey(cleanUrl)
-            ) return@forEachIndexed
+            if (activeStories.containsKey(cleanUrl) || pinnedStories.containsKey(cleanUrl)) {
+                return@forEachIndexed
+            }
+
+            val shouldRouteToActiveStories = forceCapturedMediaAsActiveStories ||
+                entry.isStoryHint ||
+                isDedicatedStoryPage
+
+            if (posts.containsKey(cleanUrl)) {
+                // If this URL was only loosely classified into posts while importing from Active Stories,
+                // promote it into Active Stories instead of leaving it in Posts.
+                if (shouldRouteToActiveStories && cleanUrl !in structuredPostUrls) {
+                    val promoted = posts.remove(cleanUrl)
+                    if (promoted != null) {
+                        val ts = if (promoted.timestampSec > 0L) promoted.timestampSec
+                        else if (entry.capturedAtSec > 0L) entry.capturedAtSec
+                        else captureBaseSec + idx
+                        activeStories[cleanUrl] = promoted.copy(
+                            section = ContentSection.STORIES,
+                            storySubSection = StorySubSection.ACTIVE,
+                            timestampSec = ts,
+                            expiresAtSec = promoted.copy(
+                                timestampSec = ts,
+                                section = ContentSection.STORIES,
+                                storySubSection = StorySubSection.ACTIVE,
+                            ).resolvedActiveStoryExpirySec(captureBaseSec),
+                        )
+                    }
+                }
+                return@forEachIndexed
+            }
 
             val mediaType = if (entry.isVideo || isLikelySnapchatVideoUrl(cleanUrl)) {
                 MediaType.VIDEO
@@ -562,7 +934,8 @@ class SnapchatStoryRepository(
                 MediaType.PHOTO
             }
             val thumb = normalizeMediaUrl(entry.thumbnailUrl) ?: cleanUrl
-            val targetSection = if (entry.isStoryHint) ContentSection.STORIES else ContentSection.POSTS
+            val targetSection = if (shouldRouteToActiveStories) ContentSection.STORIES else ContentSection.POSTS
+            val ts = if (entry.capturedAtSec > 0L) entry.capturedAtSec else captureBaseSec + idx
 
             val item = StoryItem(
                 id = "dom_${targetSection.name.lowercase()}_${idx}_${cleanUrl.hashCode()}",
@@ -570,10 +943,15 @@ class SnapchatStoryRepository(
                 mediaUrl = cleanUrl,
                 thumbnailUrl = thumb,
                 mediaType = mediaType,
-                timestampSec = 0L,
+                timestampSec = ts,
                 section = targetSection,
                 storySubSection = StorySubSection.ACTIVE,
                 title = entry.title,
+                expiresAtSec = if (targetSection == ContentSection.STORIES) {
+                    ts + StoryItem.ACTIVE_STORY_LIFETIME_SEC
+                } else {
+                    0L
+                },
             )
             if (targetSection == ContentSection.STORIES) {
                 activeStories[cleanUrl] = item
@@ -585,29 +963,61 @@ class SnapchatStoryRepository(
         sniffedMediaUrls.forEachIndexed { idx, sniffed ->
             val cleanUrl = normalizeMediaUrl(sniffed.url) ?: return@forEachIndexed
             if (isIgnoredAssetUrl(cleanUrl)) return@forEachIndexed
-            if (activeStories.containsKey(cleanUrl) ||
-                pinnedStories.containsKey(cleanUrl) ||
-                posts.containsKey(cleanUrl)
-            ) return@forEachIndexed
+            if (activeStories.containsKey(cleanUrl) || pinnedStories.containsKey(cleanUrl)) {
+                return@forEachIndexed
+            }
+
+            val shouldRouteToActiveStories = forceCapturedMediaAsActiveStories ||
+                sniffed.isFromStoryContext ||
+                isDedicatedStoryPage
+
+            if (posts.containsKey(cleanUrl)) {
+                if (shouldRouteToActiveStories && cleanUrl !in structuredPostUrls) {
+                    val promoted = posts.remove(cleanUrl)
+                    if (promoted != null) {
+                        val ts = if (promoted.timestampSec > 0L) promoted.timestampSec
+                        else if (sniffed.capturedAtSec > 0L) sniffed.capturedAtSec
+                        else captureBaseSec + idx
+                        activeStories[cleanUrl] = promoted.copy(
+                            section = ContentSection.STORIES,
+                            storySubSection = StorySubSection.ACTIVE,
+                            timestampSec = ts,
+                            expiresAtSec = promoted.copy(
+                                timestampSec = ts,
+                                section = ContentSection.STORIES,
+                                storySubSection = StorySubSection.ACTIVE,
+                            ).resolvedActiveStoryExpirySec(captureBaseSec),
+                        )
+                    }
+                }
+                return@forEachIndexed
+            }
 
             val mediaType = when {
+                sniffed.isVideo -> MediaType.VIDEO
                 isLikelySnapchatPhotoUrl(cleanUrl) -> MediaType.PHOTO
-                sniffed.isVideo || isLikelySnapchatVideoUrl(cleanUrl) -> MediaType.VIDEO
+                isLikelySnapchatVideoUrl(cleanUrl) -> MediaType.VIDEO
                 else -> MediaType.PHOTO
             }
-            val section = if (sniffed.isFromStoryContext) ContentSection.STORIES else ContentSection.POSTS
+            val section = if (shouldRouteToActiveStories) ContentSection.STORIES else ContentSection.POSTS
+            val ts = if (sniffed.capturedAtSec > 0L) sniffed.capturedAtSec else captureBaseSec + idx
             val item = StoryItem(
                 id = "cdn_${section.name.lowercase()}_${idx}_${cleanUrl.hashCode()}",
                 index = idx,
                 mediaUrl = cleanUrl,
                 thumbnailUrl = cleanUrl,
                 mediaType = mediaType,
-                timestampSec = 0L,
+                timestampSec = ts,
                 section = section,
                 storySubSection = StorySubSection.ACTIVE,
                 title = if (section == ContentSection.POSTS) {
                     if (mediaType == MediaType.VIDEO) "فيديو" else "صورة"
                 } else null,
+                expiresAtSec = if (section == ContentSection.STORIES) {
+                    ts + StoryItem.ACTIVE_STORY_LIFETIME_SEC
+                } else {
+                    0L
+                },
             )
             if (section == ContentSection.STORIES) {
                 activeStories[cleanUrl] = item
@@ -616,18 +1026,27 @@ class SnapchatStoryRepository(
             }
         }
 
-        val finalActive = finalizeItems(activeStories.values.toList(), ContentSection.STORIES, StorySubSection.ACTIVE)
+        val finalActive = finalizeItems(
+            items = activeStories.values.toList(),
+            section = ContentSection.STORIES,
+            subSection = StorySubSection.ACTIVE,
+            targetUsername = targetUsername,
+        ).map { item ->
+            item.copy(expiresAtSec = item.resolvedActiveStoryExpirySec(captureBaseSec))
+        }
         val activeUrlSet = finalActive.map { it.mediaUrl }.toSet()
         val finalPinned = finalizeItems(
-            pinnedStories.values.filterNot { it.mediaUrl in activeUrlSet },
-            ContentSection.STORIES,
-            StorySubSection.PINNED,
+            items = pinnedStories.values.filterNot { it.mediaUrl in activeUrlSet },
+            section = ContentSection.STORIES,
+            subSection = StorySubSection.PINNED,
+            targetUsername = targetUsername,
         )
         val allStoryUrls = activeUrlSet + finalPinned.map { it.mediaUrl }
         val finalPosts = finalizeItems(
-            posts.values.filterNot { it.mediaUrl in allStoryUrls },
-            ContentSection.POSTS,
-            StorySubSection.ACTIVE,
+            items = posts.values.filterNot { it.mediaUrl in allStoryUrls },
+            section = ContentSection.POSTS,
+            subSection = StorySubSection.ACTIVE,
+            targetUsername = targetUsername,
         )
 
         return StoriesPayload(
@@ -660,12 +1079,14 @@ class SnapchatStoryRepository(
         )
     }
 
-    private fun downloadHtml(
+    private fun buildBrowserRequest(
         url: String,
         userAgent: String,
         acceptJson: Boolean = false,
-    ): String {
+    ): Request {
         val cookieHeader = SnapchatCookieBridge.getCookieIfWebViewActive(url)
+        val isChromeDesktop = userAgent == DESKTOP_CHROME_UA
+        val isChromeMobile = userAgent == MOBILE_CHROME_UA
 
         val requestBuilder = Request.Builder()
             .url(url)
@@ -678,19 +1099,49 @@ class SnapchatStoryRepository(
                     "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
                 }
             )
-            .header("Accept-Language", "en-US,en;q=0.9,ar-EG;q=0.8,ar;q=0.7")
+            .header("Accept-Language", "en-US,en;q=0.9,ar;q=0.7")
 
         if (acceptJson) {
             requestBuilder.header("x-nextjs-data", "1")
-        } else {
+            requestBuilder.header("Referer", "https://www.snapchat.com/")
+            if (isChromeDesktop || isChromeMobile) {
+                requestBuilder.header("Sec-Fetch-Dest", "empty")
+                requestBuilder.header("Sec-Fetch-Mode", "cors")
+                requestBuilder.header("Sec-Fetch-Site", "same-origin")
+            }
+        } else if (isChromeDesktop || isChromeMobile) {
+            // Authentic direct navigation headers (never pair Referer with Sec-Fetch-Site: none)
             requestBuilder.header("Upgrade-Insecure-Requests", "1")
+            requestBuilder.header("Sec-Fetch-Dest", "document")
+            requestBuilder.header("Sec-Fetch-Mode", "navigate")
+            requestBuilder.header("Sec-Fetch-Site", "none")
+            requestBuilder.header("Sec-Fetch-User", "?1")
+        }
+
+        if (isChromeDesktop) {
+            requestBuilder.header("Sec-Ch-Ua", "\"Chromium\";v=\"133\", \"Not_A Brand\";v=\"24\", \"Google Chrome\";v=\"133\"")
+            requestBuilder.header("Sec-Ch-Ua-Mobile", "?0")
+            requestBuilder.header("Sec-Ch-Ua-Platform", "\"Windows\"")
+        } else if (isChromeMobile) {
+            requestBuilder.header("Sec-Ch-Ua", "\"Chromium\";v=\"133\", \"Not_A Brand\";v=\"24\", \"Google Chrome\";v=\"133\"")
+            requestBuilder.header("Sec-Ch-Ua-Mobile", "?1")
+            requestBuilder.header("Sec-Ch-Ua-Platform", "\"Android\"")
         }
 
         if (!cookieHeader.isNullOrBlank()) {
             requestBuilder.header("Cookie", cookieHeader)
         }
 
-        fastMetadataClient.newCall(requestBuilder.build()).execute().use { response ->
+        return requestBuilder.build()
+    }
+
+    private fun downloadHtml(
+        url: String,
+        userAgent: String,
+        acceptJson: Boolean = false,
+    ): String {
+        val request = buildBrowserRequest(url = url, userAgent = userAgent, acceptJson = acceptJson)
+        fastMetadataClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 throw IOException("HTTP ${response.code}")
             }
@@ -745,13 +1196,21 @@ class SnapchatStoryRepository(
             }
         }
 
+        // Guard: if Snapchat redirected a story URL onto a full public profile page (which embeds
+        // Spotlight posts in JSON-LD / OpenGraph / raw HTML), NEVER misclassify those profile posts as Active Stories!
+        val looksLikeFullProfilePage = html.contains("publicProfileInfo", ignoreCase = true) ||
+            html.contains("spotlightHighlights", ignoreCase = true) ||
+            html.contains("spotlightStoryMetadata", ignoreCase = true) ||
+            html.contains("curatedHighlights", ignoreCase = true)
+        val effectiveDedicatedStoryPage = isDedicatedStoryPage && !looksLikeFullProfilePage
+
         // 2. Parse Next.js App Router RSC chunks (`self.__next_f.push`) & inline escaped JSON BEFORE JSON-LD
         // so clean unwatermarked `snapUrls.mediaUrl` always wins over watermarked JSON-LD `VideoObject.contentUrl`.
         val normalized = unescapeEmbeddedJson(html)
         parseLooseTextForStoriesAndPosts(
             text = normalized,
             fallbackProfile = profile,
-            isDedicatedStoryPage = isDedicatedStoryPage,
+            isDedicatedStoryPage = effectiveDedicatedStoryPage,
             skippedDuplicateUrls = skippedDuplicateUrls,
         )?.let { inlinePayload ->
             absorbIntoMaps(inlinePayload)
@@ -759,7 +1218,7 @@ class SnapchatStoryRepository(
 
         // 3. Parse <script type="application/ld+json"> ADDITIVELY (never drops additional videos/photos;
         // only skips exact URL or identical-thumbnail duplicates of already-extracted clean snaps).
-        val ldSection = if (isDedicatedStoryPage) ContentSection.STORIES else ContentSection.POSTS
+        val ldSection = if (effectiveDedicatedStoryPage) ContentSection.STORIES else ContentSection.POSTS
         val existingThumbs = (activeStories.values + pinnedStories.values + posts.values)
             .map { it.thumbnailUrl }
             .toSet()
@@ -769,7 +1228,7 @@ class SnapchatStoryRepository(
             if (duplicateByThumb) {
                 skippedDuplicateUrls.add(item.mediaUrl)
                 skippedDuplicateUrls.add(item.thumbnailUrl)
-            } else if (isDedicatedStoryPage) {
+            } else if (effectiveDedicatedStoryPage) {
                 activeStories.putIfAbsent(item.mediaUrl, item)
             } else if (
                 !activeStories.containsKey(item.mediaUrl) &&
@@ -780,9 +1239,9 @@ class SnapchatStoryRepository(
         }
 
         // 4. Capture OpenGraph media additively
-        val ogSection = if (isDedicatedStoryPage) ContentSection.STORIES else ContentSection.POSTS
+        val ogSection = if (effectiveDedicatedStoryPage) ContentSection.STORIES else ContentSection.POSTS
         parseOpenGraphMedia(html, ogSection, StorySubSection.ACTIVE).forEach { ogItem ->
-            if (isDedicatedStoryPage) {
+            if (effectiveDedicatedStoryPage) {
                 activeStories.putIfAbsent(ogItem.mediaUrl, ogItem)
             } else if (!activeStories.containsKey(ogItem.mediaUrl) && !pinnedStories.containsKey(ogItem.mediaUrl)) {
                 posts.putIfAbsent(ogItem.mediaUrl, ogItem)
@@ -808,9 +1267,9 @@ class SnapchatStoryRepository(
             normalizedHtml = normalized,
             alreadyCollectedUrls = knownMediaUrls,
             knownThumbnailsToSkip = knownVideoThumbs,
-            targetSection = if (isDedicatedStoryPage) ContentSection.STORIES else ContentSection.POSTS,
+            targetSection = if (effectiveDedicatedStoryPage) ContentSection.STORIES else ContentSection.POSTS,
         ).forEach { harvested ->
-            if (isDedicatedStoryPage) {
+            if (effectiveDedicatedStoryPage) {
                 activeStories.putIfAbsent(harvested.mediaUrl, harvested)
             } else {
                 posts.putIfAbsent(harvested.mediaUrl, harvested)
@@ -887,6 +1346,7 @@ class SnapchatStoryRepository(
             if (!isVideo && !isPhoto) return@forEach
 
             val mediaType = if (isVideo) MediaType.VIDEO else MediaType.PHOTO
+            val nearbyTs = extractNearbyTimestampSec(normalizedHtml, match.range.first, match.range.last)
             results.add(
                 StoryItem(
                     id = "raw_${targetSection.name.lowercase(Locale.US)}_${results.size}_${url.hashCode().toUInt().toString(16)}",
@@ -894,13 +1354,140 @@ class SnapchatStoryRepository(
                     mediaUrl = url,
                     thumbnailUrl = url,
                     mediaType = mediaType,
-                    timestampSec = 0L,
+                    timestampSec = nearbyTs,
                     section = targetSection,
                     storySubSection = StorySubSection.ACTIVE,
                 )
             )
         }
         return results
+    }
+
+    private fun extractNearbyTimestampSec(text: String, startIdx: Int, endIdx: Int): Long {
+        val windowStart = (startIdx - 420).coerceAtLeast(0)
+        val windowEnd = (endIdx + 420).coerceAtMost(text.length)
+        val snippet = text.substring(windowStart, windowEnd)
+
+        val numericRegex = Regex(
+            """"(?:timestampInSec|timestampMs|timestampInMs|creationTimestampMs|uploadDateMs|createTimestampMs|createdTimestampMs|updateTimestampMs|publishTimestampMs|timestamp)"\s*:\s*(?:\{\s*"value"\s*:\s*)?"?(\d{9,14})"?""",
+            RegexOption.IGNORE_CASE,
+        )
+        numericRegex.find(snippet)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let { num ->
+            val sec = normalizeEpochSeconds(num)
+            if (sec > 0L) return sec
+        }
+
+        val isoRegex = Regex(
+            """"(?:uploadDate|datePublished|dateCreated|createTime|createdAt|publishTime|publishedAt)"\s*:\s*"([^"]{8,40})"""",
+            RegexOption.IGNORE_CASE,
+        )
+        isoRegex.find(snippet)?.groupValues?.getOrNull(1)?.let { iso ->
+            val sec = parseIsoTimestampSec(iso)
+            if (sec > 0L) return sec
+        }
+        return 0L
+    }
+
+    /**
+     * Enriches any photos or videos that lacked an inline JSON timestamp by querying Snapchat CDN's
+     * lightweight HTTP `HEAD` `Last-Modified` header in parallel batches.
+     * Gracefully skips failures and respects a tight per-request timeout so UI stays fast.
+     */
+    suspend fun enrichMissingTimestamps(
+        payload: StoriesPayload,
+        allowHeadOnCaptured: Boolean = false,
+    ): StoriesPayload = withContext(Dispatchers.IO) {
+        val allMissing = buildList {
+            payload.stories.forEach { if (needsCdnTimestampLookup(it, allowHeadOnCaptured)) add(it) }
+            payload.pinnedStories.forEach { if (needsCdnTimestampLookup(it, allowHeadOnCaptured)) add(it) }
+            payload.posts.forEach { if (needsCdnTimestampLookup(it, allowHeadOnCaptured)) add(it) }
+        }
+        if (allMissing.isEmpty()) return@withContext payload
+
+        val resolvedMap = fetchCdnLastModifiedTimestamps(allMissing.map { it.mediaUrl }.distinct().take(36))
+        if (resolvedMap.isEmpty()) return@withContext payload
+
+        fun applyMap(items: List<StoryItem>): List<StoryItem> = items.map { item ->
+            val cdnTs = resolvedMap[item.mediaUrl]
+            if (cdnTs != null && cdnTs > 0L && needsCdnTimestampLookup(item, allowHeadOnCaptured)) {
+                item.copy(timestampSec = cdnTs)
+            } else {
+                item
+            }
+        }
+
+        payload.copy(
+            stories = applyMap(payload.stories),
+            pinnedStories = applyMap(payload.pinnedStories),
+            posts = applyMap(payload.posts),
+        )
+    }
+
+    private suspend fun enrichItemListTimestamps(items: List<StoryItem>): List<StoryItem> = withContext(Dispatchers.IO) {
+        val missingUrls = items.filter { it.timestampSec <= 0L }.map { it.mediaUrl }.distinct().take(16)
+        if (missingUrls.isEmpty()) return@withContext items
+        val resolved = fetchCdnLastModifiedTimestamps(missingUrls)
+        if (resolved.isEmpty()) return@withContext items
+        items.map { item ->
+            val cdnTs = resolved[item.mediaUrl]
+            if (item.timestampSec <= 0L && cdnTs != null && cdnTs > 0L) {
+                item.copy(timestampSec = cdnTs)
+            } else {
+                item
+            }
+        }
+    }
+
+    private fun needsCdnTimestampLookup(item: StoryItem, allowHeadOnCaptured: Boolean): Boolean {
+        if (item.timestampSec <= 0L) return true
+        return allowHeadOnCaptured && (item.id.startsWith("dom_") || item.id.startsWith("cdn_"))
+    }
+
+    private suspend fun fetchCdnLastModifiedTimestamps(urls: List<String>): Map<String, Long> = coroutineScope {
+        val out = ConcurrentHashMap<String, Long>()
+        for (chunk in urls.chunked(8)) {
+            chunk.map { mediaUrl ->
+                async(Dispatchers.IO) {
+                    runCatching {
+                        val req = Request.Builder()
+                            .url(mediaUrl)
+                            .head()
+                            .header("User-Agent", DESKTOP_CHROME_UA)
+                            .build()
+                        headTimestampClient.newCall(req).execute().use { resp ->
+                            val lastMod = resp.header("Last-Modified")
+                            val ts = parseHttpDateSec(lastMod)
+                            if (ts > 0L) {
+                                out[mediaUrl] = ts
+                            }
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+        out
+    }
+
+    internal fun parseHttpDateSec(raw: String?): Long {
+        if (raw.isNullOrBlank()) return 0L
+        val patterns = listOf(
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy",
+        )
+        for (pattern in patterns) {
+            runCatching {
+                val sdf = SimpleDateFormat(pattern, Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("GMT")
+                }
+                val date = sdf.parse(raw.trim())
+                if (date != null) {
+                    val sec = date.time / 1000L
+                    if (sec > 1_262_304_000L) return sec // Sanity check: after year 2010
+                }
+            }
+        }
+        return 0L
     }
 
     /**
@@ -1102,7 +1689,12 @@ class SnapchatStoryRepository(
                             val title = node.optString("name").takeIf { it.isNotBlank() }
                                 ?: node.optString("description").takeIf { it.isNotBlank() }
                                 ?: if (targetSection == ContentSection.POSTS) "أضواء" else null
-                            val ts = parseIsoTimestampSec(node.optString("uploadDate"))
+                            val ts = parseIsoTimestampSec(
+                                node.optString("uploadDate")
+                                    .ifBlank { node.optString("datePublished") }
+                                    .ifBlank { node.optString("dateCreated") }
+                                    .ifBlank { node.optString("dateModified") }
+                            )
                             val views = extractEngagementCount(node)
                             results.add(
                                 StoryItem(
@@ -1126,6 +1718,12 @@ class SnapchatStoryRepository(
                         if (contentUrl != null && !isIgnoredAssetUrl(contentUrl) && seen.add(contentUrl)) {
                             val title = node.optString("name").takeIf { it.isNotBlank() }
                                 ?: if (targetSection == ContentSection.POSTS) "منشور" else null
+                            val imgTs = parseIsoTimestampSec(
+                                node.optString("uploadDate")
+                                    .ifBlank { node.optString("datePublished") }
+                                    .ifBlank { node.optString("dateCreated") }
+                                    .ifBlank { node.optString("dateModified") }
+                            )
                             results.add(
                                 StoryItem(
                                     id = "ld_${targetSection.name.lowercase()}_photo_${results.size}_${contentUrl.hashCode()}",
@@ -1133,7 +1731,7 @@ class SnapchatStoryRepository(
                                     mediaUrl = contentUrl,
                                     thumbnailUrl = contentUrl,
                                     mediaType = MediaType.PHOTO,
-                                    timestampSec = parseIsoTimestampSec(node.optString("uploadDate")),
+                                    timestampSec = imgTs,
                                     section = targetSection,
                                     storySubSection = StorySubSection.ACTIVE,
                                     title = title,
@@ -1183,21 +1781,37 @@ class SnapchatStoryRepository(
 
     private fun parseIsoTimestampSec(raw: String?): Long {
         if (raw.isNullOrBlank()) return 0L
+        val trimmed = raw.trim()
+        trimmed.toLongOrNull()?.let { numeric ->
+            val sec = normalizeEpochSeconds(numeric)
+            if (sec > 0L) return sec
+        }
         val patterns = listOf(
             "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
             "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
             "yyyy-MM-dd'T'HH:mm:ssXXX",
+            "yyyy-MM-dd",
         )
         for (pattern in patterns) {
             runCatching {
                 val sdf = SimpleDateFormat(pattern, Locale.US).apply {
                     timeZone = TimeZone.getTimeZone("UTC")
                 }
-                val date = sdf.parse(raw)
-                if (date != null) return date.time / 1000L
+                val date = sdf.parse(trimmed)
+                if (date != null) {
+                    val sec = date.time / 1000L
+                    if (sec > 1_262_304_000L) return sec
+                }
             }
         }
         return 0L
+    }
+
+    private fun normalizeEpochSeconds(rawNumeric: Long): Long {
+        if (rawNumeric <= 0L) return 0L
+        val sec = if (rawNumeric > 10_000_000_000L) rawNumeric / 1000L else rawNumeric
+        return if (sec > 1_262_304_000L) sec else 0L
     }
 
     internal fun extractNextDataJson(html: String): String? {
@@ -1229,19 +1843,29 @@ class SnapchatStoryRepository(
             pageProps.optJSONObject("story"),
             pageProps.optJSONObject("publicStory"),
             pageProps.optJSONObject("publicProfileStory"),
+            pageProps.optJSONObject("profileStory"),
             pageProps.optJSONObject("userStory"),
             pageProps.optJSONObject("liveStory"),
             pageProps.optJSONObject("activeStory"),
             pageProps.optJSONObject("webStory"),
             pageProps.optJSONObject("storyMetadata"),
+            pageProps.optJSONObject("storyPlayer"),
+            pageProps.optJSONObject("storyInfo"),
+            pageProps.optJSONObject("storyCard"),
+            pageProps.optJSONObject("encodedStory"),
+            pageProps.optJSONObject("linkPreview")?.optJSONObject("story"),
             pageProps.optJSONObject("preselectedStory"),
             pageProps.optJSONObject("preselectedStory")?.optJSONObject("premiumStory")?.optJSONObject("playerStory"),
             pageProps.optJSONObject("userProfile")?.optJSONObject("story"),
             pageProps.optJSONObject("userProfile")?.optJSONObject("publicStory"),
+            pageProps.optJSONObject("userProfile")?.optJSONObject("publicProfileStory"),
             pageProps.optJSONObject("userProfile")?.optJSONObject("user")?.optJSONObject("story"),
             pageProps.optJSONObject("userProfile")?.optJSONObject("publicProfileInfo")?.optJSONObject("story"),
+            pageProps.optJSONObject("userProfile")?.optJSONObject("publicProfileInfo")?.optJSONObject("publicStory"),
             pageProps.optJSONObject("userProfile")?.optJSONObject("userInfo")?.optJSONObject("story"),
+            pageProps.optJSONObject("userProfile")?.optJSONObject("userInfo")?.optJSONObject("publicStory"),
             pageProps.optJSONObject("publicProfileInfo")?.optJSONObject("story"),
+            pageProps.optJSONObject("publicProfileInfo")?.optJSONObject("publicStory"),
             pageProps.optJSONObject("initialData")?.optJSONObject("story"),
             pageProps.optJSONObject("data")?.optJSONObject("story"),
             pageProps.optJSONObject("data")?.optJSONObject("publicStory"),
@@ -1251,10 +1875,19 @@ class SnapchatStoryRepository(
             extractSnapsDeepFromStoryObject(container, rawActiveStorySnaps)
         }
 
-        // Also support plural active story arrays (`stories`, `publicStories`, `liveStories`)
-        listOf("stories", "publicStories", "liveStories").forEach { arrayKey ->
+        // Direct snapList attached to publicProfileInfo or pageProps
+        extractTaggedSnaps(pageProps.optJSONArray("snapList"), null, rawActiveStorySnaps)
+        extractTaggedSnaps(
+            pageProps.optJSONObject("publicProfileInfo")?.optJSONArray("snapList"),
+            null,
+            rawActiveStorySnaps,
+        )
+
+        // Also support plural active story arrays (`stories`, `publicStories`, `liveStories`, `activeStories`)
+        listOf("stories", "publicStories", "liveStories", "activeStories").forEach { arrayKey ->
             val arr = pageProps.optJSONArray(arrayKey)
                 ?: pageProps.optJSONObject("userProfile")?.optJSONArray(arrayKey)
+                ?: pageProps.optJSONObject("userProfile")?.optJSONObject("publicProfileInfo")?.optJSONArray(arrayKey)
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val itemObj = arr.optJSONObject(i) ?: continue
@@ -1308,6 +1941,7 @@ class SnapchatStoryRepository(
         val title: String?,
         val defaultToVideo: Boolean = false,
         val engagementCount: Long = 0L,
+        val inheritedTimestampSec: Long = 0L,
     )
 
     private enum class ScanBranch {
@@ -1432,6 +2066,8 @@ class SnapchatStoryRepository(
         extractTaggedSnaps(storyObj.optJSONArray("snapList"), null, out)
         extractTaggedSnaps(storyObj.optJSONArray("snaps"), null, out)
         extractTaggedSnaps(storyObj.optJSONArray("storySnaps"), null, out)
+        extractTaggedSnaps(storyObj.optJSONArray("snapItems"), null, out)
+        extractTaggedSnaps(storyObj.optJSONArray("mediaList"), null, out)
 
         // Support nested array of stories inside a story wrapper
         val nestedStoriesArr = storyObj.optJSONArray("stories")
@@ -1443,11 +2079,19 @@ class SnapchatStoryRepository(
         }
 
         // If this object itself looks like a single direct snap item
-        if (storyObj.has("snapUrls") || storyObj.has("mediaUrl") || storyObj.has("encodedMediaUrl")) {
+        if (storyObj.has("snapUrls") ||
+            storyObj.has("mediaUrl") ||
+            storyObj.has("encodedMediaUrl") ||
+            storyObj.has("snapMediaUrl")
+        ) {
             out.add(TaggedSnap(storyObj, null))
         }
 
-        val nestedKeys = listOf("playerStory", "premiumStory", "story", "publicStory", "encodedStory", "storyData", "highlight")
+        val nestedKeys = listOf(
+            "playerStory", "premiumStory", "story", "publicStory", "publicProfileStory",
+            "liveStory", "activeStory", "encodedStory", "storyData", "storyMetadata",
+            "storyCard", "storyInfo", "highlight",
+        )
         for (nestedKey in nestedKeys) {
             val nested = storyObj.optJSONObject(nestedKey)
             if (nested != null) {
@@ -1470,6 +2114,24 @@ class SnapchatStoryRepository(
             pageProps.optJSONObject("data"),
         )
 
+        val metaTimestampByStoryId = HashMap<String, Long>()
+        for (container in containers) {
+            for (key in PINNED_HIGHLIGHT_KEYS) {
+                val arr = container.optJSONArray(key) ?: continue
+                for (i in 0 until arr.length()) {
+                    val entry = arr.optJSONObject(i) ?: continue
+                    val sid = readNestedString(entry, "storyId")
+                        ?: readNestedString(entry, "highlightId")
+                        ?: readNestedString(entry, "id")
+                        ?: continue
+                    val ts = resolveTimestampSec(entry)
+                    if (ts > 0L) {
+                        metaTimestampByStoryId[sid] = maxOf(metaTimestampByStoryId[sid] ?: 0L, ts)
+                    }
+                }
+            }
+        }
+
         for (container in containers) {
             for (key in PINNED_HIGHLIGHT_KEYS) {
                 val arr = container.optJSONArray(key) ?: continue
@@ -1478,6 +2140,7 @@ class SnapchatStoryRepository(
                     defaultTitle = null,
                     isSpotlight = false,
                     out = out,
+                    timestampByStoryId = metaTimestampByStoryId,
                 )
             }
         }
@@ -1510,8 +2173,9 @@ class SnapchatStoryRepository(
 
         val cleanStoryIds = LinkedHashSet<String>()
 
-        // Pre-index engagement/view counts from spotlightStoryMetadata so clean spotlightHighlights inherit real view counts
+        // Pre-index engagement/view counts AND publish timestamps from spotlightStoryMetadata so clean spotlightHighlights inherit both
         val metaViewsByStoryId = HashMap<String, Long>()
+        val metaTimestampByStoryId = HashMap<String, Long>()
         for (container in containers) {
             for (key in fallbackMetadataKeys) {
                 val arr = container.optJSONArray(key) ?: continue
@@ -1525,11 +2189,16 @@ class SnapchatStoryRepository(
                     if (count > 0L) {
                         metaViewsByStoryId[sid] = maxOf(metaViewsByStoryId[sid] ?: 0L, count)
                     }
+                    val ts = resolveTimestampSec(entry)
+                    if (ts > 0L) {
+                        metaTimestampByStoryId[sid] = maxOf(metaTimestampByStoryId[sid] ?: 0L, ts)
+                    }
                 }
             }
         }
 
         // Pass 1: Extract CLEAN unwatermarked `snapUrls.mediaUrl` from spotlightHighlights first
+        val cleanBeforeSize = out.size
         for (container in containers) {
             for (key in cleanSpotlightKeys) {
                 val arr = container.optJSONArray(key) ?: continue
@@ -1540,11 +2209,26 @@ class SnapchatStoryRepository(
                     out = out,
                     collectedStoryIds = cleanStoryIds,
                     engagementByStoryId = metaViewsByStoryId,
+                    timestampByStoryId = metaTimestampByStoryId,
                 )
             }
         }
 
-        // Pass 2: Also include ALL `spotlightStoryMetadata` entries whose storyId wasn't already extracted cleanly
+        // Collect normalized thumbnail URLs of clean unwatermarked videos so Pass 2 never duplicates them
+        // with watermarked `videoMetadata.contentUrl` entries even if storyId formats differ
+        val cleanThumbnails = LinkedHashSet<String>()
+        for (idx in cleanBeforeSize until out.size) {
+            val snap = out[idx].json
+            val snapUrls = snap.optJSONObject("snapUrls")
+            val thumb = normalizeMediaUrl(
+                readNestedString(snapUrls, "mediaPreviewUrl")
+                    ?: readNestedString(snap, "thumbnailUrl")
+                    ?: readNestedString(snap, "previewUrl")
+            )
+            if (thumb != null) cleanThumbnails.add(thumb)
+        }
+
+        // Pass 2: Also include `spotlightStoryMetadata` entries whose storyId AND thumbnail weren't already extracted cleanly
         for (container in containers) {
             for (key in fallbackMetadataKeys) {
                 val arr = container.optJSONArray(key) ?: continue
@@ -1554,9 +2238,11 @@ class SnapchatStoryRepository(
                     isSpotlight = true,
                     out = out,
                     skipStoryIds = cleanStoryIds,
+                    skipThumbnails = cleanThumbnails,
                     skipVideoMetadataFallback = false,
                     skippedDuplicateUrls = skippedDuplicateUrls,
                     engagementByStoryId = metaViewsByStoryId,
+                    timestampByStoryId = metaTimestampByStoryId,
                 )
             }
         }
@@ -1571,16 +2257,22 @@ class SnapchatStoryRepository(
         out: MutableList<TaggedSnap>,
         collectedStoryIds: MutableSet<String>? = null,
         skipStoryIds: Set<String> = emptySet(),
+        skipThumbnails: Set<String> = emptySet(),
         skipVideoMetadataFallback: Boolean = false,
         skippedDuplicateUrls: MutableSet<String>? = null,
         engagementByStoryId: Map<String, Long> = emptyMap(),
+        timestampByStoryId: Map<String, Long> = emptyMap(),
     ) {
         for (i in 0 until array.length()) {
             val entry = array.optJSONObject(i) ?: continue
             val entryStoryId = readNestedString(entry, "storyId")
                 ?: readNestedString(entry, "highlightId")
                 ?: readNestedString(entry, "id")
-            if (!entryStoryId.isNullOrBlank() && entryStoryId in skipStoryIds) {
+            val entryVideoThumb = normalizeMediaUrl(entry.optJSONObject("videoMetadata")?.optString("thumbnailUrl"))
+                ?: normalizeMediaUrl(readNestedString(entry, "thumbnailUrl"))
+            val alreadyCleanById = !entryStoryId.isNullOrBlank() && entryStoryId in skipStoryIds
+            val alreadyCleanByThumb = entryVideoThumb != null && entryVideoThumb in skipThumbnails
+            if (alreadyCleanById || alreadyCleanByThumb) {
                 if (skippedDuplicateUrls != null) {
                     val vm = entry.optJSONObject("videoMetadata")
                     normalizeMediaUrl(vm?.optString("contentUrl"))?.let { skippedDuplicateUrls.add(it) }
@@ -1600,6 +2292,10 @@ class SnapchatStoryRepository(
                 extractEngagementCount(entry),
                 entryStoryId?.let { engagementByStoryId[it] } ?: 0L,
             )
+            val entryTimestampSec = maxOf(
+                resolveTimestampSec(entry),
+                entryStoryId?.let { timestampByStoryId[it] } ?: 0L,
+            )
 
             val snapList = entry.optJSONArray("snapList")
                 ?: entry.optJSONArray("snaps")
@@ -1617,6 +2313,7 @@ class SnapchatStoryRepository(
                     out = out,
                     defaultToVideo = isSpotlight,
                     inheritedEngagement = entryEngagement,
+                    inheritedTimestampSec = entryTimestampSec,
                 )
             } else if (
                 entry.has("snapUrls") ||
@@ -1634,12 +2331,29 @@ class SnapchatStoryRepository(
                         put("mediaUrl", videoContentUrl)
                         put("thumbnailUrl", videoMeta.optString("thumbnailUrl"))
                         put("snapMediaType", "VIDEO")
-                        put("timestampInSec", videoMeta.optLong("uploadDateMs", 0L))
+                        val metaTs = resolveTimestampSec(videoMeta).takeIf { it > 0L } ?: entryTimestampSec
+                        put("timestampInSec", metaTs)
                     }
-                    out.add(TaggedSnap(synth, entryTitle, defaultToVideo = true, engagementCount = entryEngagement))
+                    out.add(
+                        TaggedSnap(
+                            json = synth,
+                            title = entryTitle,
+                            defaultToVideo = true,
+                            engagementCount = entryEngagement,
+                            inheritedTimestampSec = entryTimestampSec,
+                        )
+                    )
                 } else {
                     if (!entryStoryId.isNullOrBlank()) collectedStoryIds?.add(entryStoryId)
-                    out.add(TaggedSnap(entry, entryTitle, defaultToVideo = isSpotlight, engagementCount = entryEngagement))
+                    out.add(
+                        TaggedSnap(
+                            json = entry,
+                            title = entryTitle,
+                            defaultToVideo = isSpotlight,
+                            engagementCount = entryEngagement,
+                            inheritedTimestampSec = entryTimestampSec,
+                        )
+                    )
                 }
             } else if (!isSpotlight) {
                 // Keep cover image of a Highlight / Saved Story album if no inline snapList was embedded
@@ -1654,8 +2368,19 @@ class SnapchatStoryRepository(
                         put("mediaUrl", coverUrl)
                         put("thumbnailUrl", coverUrl)
                         put("snapMediaType", "IMAGE")
+                        if (entryTimestampSec > 0L) {
+                            put("timestampInSec", entryTimestampSec)
+                        }
                     }
-                    out.add(TaggedSnap(coverSnap, entryTitle, defaultToVideo = false, engagementCount = entryEngagement))
+                    out.add(
+                        TaggedSnap(
+                            json = coverSnap,
+                            title = entryTitle,
+                            defaultToVideo = false,
+                            engagementCount = entryEngagement,
+                            inheritedTimestampSec = entryTimestampSec,
+                        )
+                    )
                 }
             }
         }
@@ -1767,6 +2492,7 @@ class SnapchatStoryRepository(
         out: MutableList<TaggedSnap>,
         defaultToVideo: Boolean = false,
         inheritedEngagement: Long = 0L,
+        inheritedTimestampSec: Long = 0L,
     ) {
         if (array == null) return
         for (i in 0 until array.length()) {
@@ -1778,6 +2504,7 @@ class SnapchatStoryRepository(
                     title = title,
                     defaultToVideo = defaultToVideo,
                     engagementCount = snapEngagement,
+                    inheritedTimestampSec = inheritedTimestampSec,
                 )
             )
         }
@@ -1900,8 +2627,9 @@ class SnapchatStoryRepository(
 
         // 3. Active 24h Stories
         listOf(
-            "story", "publicStory", "publicProfileStory", "userStory",
+            "story", "publicStory", "publicProfileStory", "profileStory", "userStory",
             "liveStory", "activeStory", "preselectedStory", "playerStory", "webStory",
+            "storyPlayer", "storyInfo", "storyCard", "encodedStory",
         ).forEach { key ->
             extractJsonObjectsForKey(text, key).forEach { storyObj ->
                 extractSnapsDeepFromStoryObject(storyObj, activeStorySnaps)
@@ -1919,9 +2647,13 @@ class SnapchatStoryRepository(
         extractJsonArraysForKey(text, "snapList").forEach { arr ->
             val temp = mutableListOf<TaggedSnap>()
             extractTaggedSnaps(arr, null, temp)
-            val builtTemp = buildStoryItems(temp, ContentSection.STORIES, StorySubSection.ACTIVE)
-            temp.forEachIndexed { i, taggedSnap ->
-                val url = builtTemp.getOrNull(i)?.mediaUrl
+            temp.forEach { taggedSnap ->
+                val builtOne = buildStoryItems(
+                    listOf(taggedSnap),
+                    ContentSection.STORIES,
+                    StorySubSection.ACTIVE,
+                ).firstOrNull()
+                val url = builtOne?.mediaUrl
                 if (url != null && url !in pinnedUrlsSoFar && url !in postUrlsSoFar && activeUrlsSoFar.add(url)) {
                     activeStorySnaps.add(taggedSnap)
                 }
@@ -2087,12 +2819,17 @@ class SnapchatStoryRepository(
             val snap = tagged.json
             val snapUrls = snap.optJSONObject("snapUrls")
             val mediaObj = snap.optJSONObject("media") ?: snap.optJSONObject("mediaInfo")
+            val boltObj = snap.optJSONObject("boltMedia")
 
             val rawMediaUrl = readNestedString(snapUrls, "mediaUrl")
                 ?: readNestedString(snapUrls, "encodedMediaUrl")
                 ?: readNestedString(snapUrls, "streamingMediaUrl")
                 ?: readNestedString(snapUrls, "boltMediaUrl")
+                ?: readNestedString(snapUrls, "url")
+                ?: readNestedString(boltObj, "mediaUrl")
+                ?: readNestedString(boltObj, "url")
                 ?: readNestedString(snap, "mediaUrl")
+                ?: readNestedString(snap, "snapMediaUrl")
                 ?: readNestedString(snap, "encodedMediaUrl")
                 ?: readNestedString(snap, "streamingMediaUrl")
                 ?: readNestedString(snap, "boltMediaUrl")
@@ -2104,6 +2841,7 @@ class SnapchatStoryRepository(
                 ?: readNestedString(mediaObj, "imageUrl")
                 ?: readNestedString(mediaObj, "url")
                 ?: readNestedString(snapUrls, "mediaPreviewUrl")
+                ?: readNestedString(snap, "mediaPreviewUrl")
                 ?: return@forEachIndexed
 
             val mediaUrl = normalizeMediaUrl(rawMediaUrl) ?: return@forEachIndexed
@@ -2132,7 +2870,7 @@ class SnapchatStoryRepository(
             val uniqueId = "${prefix}_${snapId}_$urlHash"
 
             val mediaType = resolveMediaType(snap, mediaUrl, thumbUrl, tagged.defaultToVideo)
-            val timestampSec = resolveTimestampSec(snap)
+            val timestampSec = resolveTimestampSec(snap).takeIf { it > 0L } ?: tagged.inheritedTimestampSec
             val durationSec = resolveDurationSec(snap)
             val viewCount = maxOf(tagged.engagementCount, extractEngagementCount(snap))
 
@@ -2303,30 +3041,64 @@ class SnapchatStoryRepository(
         return if (defaultToVideo) MediaType.VIDEO else MediaType.PHOTO
     }
 
-    private fun resolveTimestampSec(snap: JSONObject): Long {
-        val candidates = listOf(
+    private fun resolveTimestampSec(snap: JSONObject, depth: Int = 0): Long {
+        if (depth > 2) return 0L
+        val candidates: List<Any?> = listOf(
             snap.opt("timestampInSec"),
             snap.opt("timestamp"),
+            snap.opt("timestampMs"),
+            snap.opt("timestampInMs"),
             snap.opt("creationTimestampMs"),
+            snap.opt("creationTimestampSec"),
+            snap.opt("createTimestampMs"),
+            snap.opt("createdTimestampMs"),
+            snap.opt("createdTimestampSec"),
             snap.opt("uploadDateMs"),
+            snap.opt("uploadDate"),
+            snap.opt("datePublished"),
+            snap.opt("dateCreated"),
+            snap.opt("dateModified"),
+            snap.opt("createTime"),
+            snap.opt("createdAt"),
+            snap.opt("publishTime"),
+            snap.opt("publishTimestampMs"),
+            snap.opt("publishedAt"),
+            snap.opt("postedAt"),
+            snap.opt("updateTimestampMs"),
+            snap.opt("updatedTimestampMs"),
+            snap.opt("lastUpdatedTimestampMs"),
         )
         for (candidate in candidates) {
-            val numeric = when (candidate) {
+            val numeric: Long? = when (candidate) {
                 is Number -> candidate.toLong()
-                is String -> candidate.toLongOrNull() ?: parseIsoTimestampSec(candidate).takeIf { it > 0L }
+                is String -> candidate.trim().toLongOrNull() ?: parseIsoTimestampSec(candidate).takeIf { it > 0L }
                 is JSONObject -> {
-                    val v = candidate.opt("value")
-                    when (v) {
+                    when (val v = candidate.opt("value")) {
                         is Number -> v.toLong()
-                        is String -> v.toLongOrNull()
+                        is String -> v.trim().toLongOrNull() ?: parseIsoTimestampSec(v).takeIf { it > 0L }
                         else -> null
                     }
                 }
-
                 else -> null
             }
             if (numeric != null && numeric > 0L) {
-                return if (numeric > 10_000_000_000L) numeric / 1000L else numeric
+                val sec = normalizeEpochSeconds(numeric)
+                if (sec > 0L) return sec
+            }
+        }
+        val nestedContainers = listOf(
+            "videoMetadata",
+            "imageMetadata",
+            "mediaMetadata",
+            "metadata",
+            "storyMetadata",
+            "snapMetadata",
+        )
+        for (key in nestedContainers) {
+            val nested = snap.optJSONObject(key)
+            if (nested != null) {
+                val nestedTs = resolveTimestampSec(nested, depth + 1)
+                if (nestedTs > 0L) return nestedTs
             }
         }
         return 0L
@@ -2359,9 +3131,11 @@ class SnapchatStoryRepository(
         )
 
         private const val DESKTOP_CHROME_UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+        private const val FIREFOX_DESKTOP_UA =
+            "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0"
         private const val MOBILE_CHROME_UA =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
         private const val IOS_SAFARI_UA =
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
         private const val GOOGLEBOT_UA =
@@ -2415,23 +3189,197 @@ data class SniffedCdnUrl(
     val url: String,
     val isVideo: Boolean,
     val isFromStoryContext: Boolean,
+    val capturedAtSec: Long = 0L,
 )
 
 /**
- * Prevents calling `CookieManager.getInstance()` before a WebView has actually been initialized,
- * avoiding premature Chromium WebView bootstrap (and `variations_seed_loader` errors) on cold start.
+ * Bridges authenticated Snapchat Web cookies to OkHttp/Coil WITHOUT prematurely initializing
+ * Android System WebView (`CookieManager.getInstance()`), preventing Chromium startup overhead
+ * and `variations_seed_loader.cc(37) Seed missing signature.` errors on cold start.
+ *
+ * Cookies are snapshotted into SharedPreferences + an in-memory map while a real WebView is
+ * already active, and served purely from memory on subsequent app launches.
  */
 object SnapchatCookieBridge {
-    private val webViewActive = java.util.concurrent.atomic.AtomicBoolean(false)
+    private const val PREFS_NAME = "snapchat_web_session_prefs"
+    private const val KEY_CONNECTED = "web_session_connected"
+    private const val KEY_PENDING_COOKIE_CLEAR = "web_session_pending_cookie_clear"
+
+    private val SNAPCHAT_COOKIE_HOSTS = listOf(
+        "www.snapchat.com",
+        "story.snapchat.com",
+        "web.snapchat.com",
+        "snapchat.com",
+    )
+
+    private val webViewActive = AtomicBoolean(false)
+    private val seedSanitized = AtomicBoolean(false)
+    private val cachedCookiesByHost = ConcurrentHashMap<String, String>()
 
     fun markWebViewActive() {
         webViewActive.set(true)
     }
 
+    /**
+     * Removes unsigned/corrupt Chromium `variations_seed` files inside `app_webview/` before
+     * the first `WebView` is constructed in this process, avoiding
+     * `E/chromium: [ERROR:variations_seed_loader.cc(37)] Seed missing signature.`.
+     */
+    fun sanitizeWebViewVariationsSeed(context: Context) {
+        if (!seedSanitized.compareAndSet(false, true)) return
+        runCatching {
+            val appCtx = context.applicationContext
+            val candidateDirs = linkedSetOf<File>()
+            appCtx.filesDir?.parentFile?.let { parent ->
+                candidateDirs += File(parent, "app_webview")
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                candidateDirs += File(appCtx.dataDir, "app_webview")
+            }
+            val seedFileNames = listOf(
+                "variations_seed",
+                "variations_seed_new",
+                "variations_stamp",
+            )
+            candidateDirs.forEach { dir ->
+                if (dir.exists() && dir.isDirectory) {
+                    seedFileNames.forEach { name ->
+                        val seedFile = File(dir, name)
+                        if (seedFile.exists() && seedFile.isFile) {
+                            runCatching { seedFile.delete() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Applies any deferred WebView cookie wipe requested while WebView was inactive.
+     * Call ONLY immediately after constructing a real `WebView` instance.
+     */
+    fun applyPendingWebViewCookieClearIfNeeded(context: Context) {
+        val prefs = runCatching {
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        }.getOrNull() ?: return
+        if (!prefs.getBoolean(KEY_PENDING_COOKIE_CLEAR, false)) return
+        prefs.edit().putBoolean(KEY_PENDING_COOKIE_CLEAR, false).apply()
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.removeAllCookies(null)
+            cm.flush()
+        }
+    }
+
+    fun isSessionConnected(context: Context): Boolean {
+        return runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_CONNECTED, false)
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Restores cached Snapchat cookie headers from SharedPreferences into memory WITHOUT
+     * touching `CookieManager.getInstance()` or starting Chromium WebView.
+     */
+    fun restoreSessionIfConnected(context: Context): Boolean {
+        val prefs = runCatching {
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        }.getOrNull() ?: return false
+        val connected = prefs.getBoolean(KEY_CONNECTED, false)
+        if (connected) {
+            SNAPCHAT_COOKIE_HOSTS.forEach { host ->
+                val stored = prefs.getString(cookiePrefKey(host), null)?.trim()
+                if (!stored.isNullOrBlank()) {
+                    cachedCookiesByHost[host] = stored
+                }
+            }
+        } else {
+            cachedCookiesByHost.clear()
+        }
+        return connected
+    }
+
+    /**
+     * Captures current Snapchat cookies from `CookieManager` into memory and SharedPreferences.
+     * No-op if no real `WebView` has been constructed yet in this process.
+     */
+    fun snapshotCookiesFromWebView(context: Context) {
+        if (!webViewActive.get()) return
+        runCatching {
+            val cm = CookieManager.getInstance()
+            val editor = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+            SNAPCHAT_COOKIE_HOSTS.forEach { host ->
+                val cookie = cm.getCookie("https://$host")?.trim()
+                if (!cookie.isNullOrBlank()) {
+                    cachedCookiesByHost[host] = cookie
+                    editor.putString(cookiePrefKey(host), cookie)
+                }
+            }
+            editor.apply()
+            cm.flush()
+        }
+    }
+
+    fun markSessionConnected(context: Context) {
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_CONNECTED, true)
+                .putBoolean(KEY_PENDING_COOKIE_CLEAR, false)
+                .apply()
+        }
+        if (webViewActive.get()) {
+            snapshotCookiesFromWebView(context)
+        }
+    }
+
+    fun clearSession(context: Context) {
+        cachedCookiesByHost.clear()
+        val wasActive = webViewActive.getAndSet(false)
+        runCatching {
+            val editor = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_CONNECTED, false)
+                .putBoolean(KEY_PENDING_COOKIE_CLEAR, !wasActive)
+            SNAPCHAT_COOKIE_HOSTS.forEach { host ->
+                editor.remove(cookiePrefKey(host))
+            }
+            editor.apply()
+        }
+        if (wasActive) {
+            runCatching {
+                val cm = CookieManager.getInstance()
+                cm.removeAllCookies(null)
+                cm.flush()
+            }
+        }
+    }
+
+    /**
+     * Returns cached Snapchat cookies purely from memory (zero Chromium bootstrap).
+     * Falls back to `CookieManager` ONLY if a real `WebView` is already active in this process.
+     */
     fun getCookieIfWebViewActive(url: String): String? {
+        val host = runCatching { URI(url).host?.lowercase(Locale.US) }.getOrNull() ?: return null
+        val isSnapchatHost = host == "snapchat.com" || host.endsWith(".snapchat.com")
+        if (!isSnapchatHost) return null
+
+        cachedCookiesByHost[host]?.takeIf { it.isNotBlank() }?.let { return it }
+        cachedCookiesByHost["www.snapchat.com"]?.takeIf { it.isNotBlank() }?.let { return it }
+        cachedCookiesByHost["snapchat.com"]?.takeIf { it.isNotBlank() }?.let { return it }
+
         if (!webViewActive.get()) return null
         return runCatching {
-            CookieManager.getInstance().getCookie(url)
+            CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotBlank() }
         }.getOrNull()
     }
+
+    private fun cookiePrefKey(host: String): String =
+        "cookie_${host.replace('.', '_')}"
 }

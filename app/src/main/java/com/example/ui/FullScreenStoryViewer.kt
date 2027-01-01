@@ -108,8 +108,6 @@ fun FullScreenStoryViewer(
     onShareStory: (StoryItem) -> Unit,
     isLocalDownloadMode: Boolean = false,
     onDeleteStory: ((StoryItem) -> Unit)? = null,
-    hideVideoWatermark: Boolean = true,
-    onToggleHideVideoWatermark: (() -> Unit)? = null,
 ) {
     BackHandler(onBack = onClose)
 
@@ -146,7 +144,7 @@ fun FullScreenStoryViewer(
                     story = story,
                     isCurrentPage = isCurrentPage,
                     isMuted = isMuted,
-                    hideWatermark = hideVideoWatermark && !isLocalDownloadMode,
+                    hideWatermark = false,
                     onToggleMute = { isMuted = !isMuted },
                 )
             } else {
@@ -216,52 +214,6 @@ fun FullScreenStoryViewer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (!isLocalDownloadMode && activeStory.mediaType == MediaType.VIDEO && onToggleHideVideoWatermark != null) {
-                        Surface(
-                            onClick = onToggleHideVideoWatermark,
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (hideVideoWatermark) {
-                                SpotlightGold.copy(alpha = 0.22f)
-                            } else {
-                                Color.White.copy(alpha = 0.14f)
-                            },
-                            border = BorderStroke(
-                                1.dp,
-                                if (hideVideoWatermark) SpotlightGold else Color.White.copy(alpha = 0.3f),
-                            ),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("viewer_watermark_toggle"),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(
-                                    imageVector = if (hideVideoWatermark) {
-                                        Icons.Rounded.AutoFixHigh
-                                    } else {
-                                        Icons.Rounded.CropFree
-                                    },
-                                    contentDescription = stringResource(R.string.cd_toggle_watermark_hide),
-                                    tint = if (hideVideoWatermark) SpotlightGold else Color.White,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    text = if (hideVideoWatermark) {
-                                        stringResource(R.string.action_hide_username_watermark)
-                                    } else {
-                                        stringResource(R.string.action_show_original_video)
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (hideVideoWatermark) SpotlightGold else Color.White,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                            }
-                        }
-                    }
-
                     if (!isLocalDownloadMode) {
                         // Toggle selection directly from viewer
                         Surface(

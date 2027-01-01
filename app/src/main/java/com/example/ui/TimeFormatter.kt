@@ -13,7 +13,7 @@ object TimeFormatter {
         val nowSec = System.currentTimeMillis() / 1000L
         val diff = (nowSec - timestampSec).coerceAtLeast(0L)
         return when {
-            diff < 60L -> "الآن"
+            diff < 60L -> "منذ لحظات"
             diff < 3600L -> {
                 val mins = diff / 60L
                 when (mins) {
@@ -34,12 +34,33 @@ object TimeFormatter {
                 }
             }
 
-            else -> {
+            diff < 86400L * 30L -> {
                 val days = diff / 86400L
                 when (days) {
                     1L -> "منذ يوم"
                     2L -> "منذ يومين"
-                    else -> "منذ $days أيام"
+                    in 3L..10L -> "منذ $days أيام"
+                    else -> "منذ $days يوماً"
+                }
+            }
+
+            diff < 86400L * 365L -> {
+                val months = (diff / (86400L * 30L)).coerceAtLeast(1L)
+                when (months) {
+                    1L -> "منذ شهر"
+                    2L -> "منذ شهرين"
+                    in 3L..10L -> "منذ $months أشهر"
+                    else -> "منذ $months شهراً"
+                }
+            }
+
+            else -> {
+                val years = (diff / (86400L * 365L)).coerceAtLeast(1L)
+                when (years) {
+                    1L -> "منذ سنة"
+                    2L -> "منذ سنتين"
+                    in 3L..10L -> "منذ $years سنوات"
+                    else -> "منذ $years سنة"
                 }
             }
         }

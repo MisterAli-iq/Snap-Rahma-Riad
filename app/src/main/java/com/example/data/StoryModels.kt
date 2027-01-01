@@ -34,7 +34,32 @@ data class StoryItem(
     val storySubSection: StorySubSection = StorySubSection.ACTIVE,
     val title: String? = null,
     val viewCount: Long = 0L,
-)
+    val expiresAtSec: Long = 0L,
+) {
+    fun isActiveStoryExpired(nowSec: Long = System.currentTimeMillis() / 1000L): Boolean {
+        if (section != ContentSection.STORIES || storySubSection != StorySubSection.ACTIVE) {
+            return false
+        }
+        return when {
+            expiresAtSec > 0L -> nowSec >= expiresAtSec
+            timestampSec > 0L -> (nowSec - timestampSec) >= ACTIVE_STORY_LIFETIME_SEC
+            else -> false
+        }
+    }
+
+    fun resolvedActiveStoryExpirySec(nowSec: Long = System.currentTimeMillis() / 1000L): Long {
+        if (expiresAtSec > 0L) return expiresAtSec
+        if (timestampSec > 0L) {
+            val naturalExpiry = timestampSec + ACTIVE_STORY_LIFETIME_SEC
+            if (naturalExpiry > nowSec) return naturalExpiry
+        }
+        return nowSec + ACTIVE_STORY_LIFETIME_SEC
+    }
+
+    companion object {
+        const val ACTIVE_STORY_LIFETIME_SEC = 24L * 60L * 60L // 24 hours
+    }
+}
 
 data class ArtistProfile(
     val username: String = RAHMA_USERNAME,
@@ -92,6 +117,7 @@ data class SharedPostPayload(
     val items: List<StoryItem>,
     val authorUsername: String? = null,
     val authorDisplayName: String? = null,
+    val isStory: Boolean = false,
 )
 
 data class DomMediaEntry(
@@ -100,4 +126,5 @@ data class DomMediaEntry(
     val isVideo: Boolean,
     val title: String?,
     val isStoryHint: Boolean,
+    val capturedAtSec: Long = 0L,
 )

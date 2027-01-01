@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.MovieCreation
 import androidx.compose.material.icons.rounded.Photo
@@ -1010,31 +1011,49 @@ fun StoryGridTile(
             }
         }
 
-        // Clean bottom bar: show only relative time (if available) and saved check — never overlay account username or captions on videos/photos
+        // Clean bottom bar: show relative publish time ("منذ ...") on BOTH photos and videos, plus saved indicator
         val timeText = TimeFormatter.formatRelativeArabic(story.timestampSec)
         if (timeText.isNotBlank() || isSaved) {
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 7.dp),
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (timeText.isNotBlank()) {
-                    Text(
-                        text = timeText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White.copy(alpha = 0.88f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color.Black.copy(alpha = 0.56f),
                         modifier = Modifier.weight(1f, fill = false),
-                    )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Schedule,
+                                contentDescription = null,
+                                tint = SpotlightGold.copy(alpha = 0.92f),
+                                modifier = Modifier.size(11.dp),
+                            )
+                            Text(
+                                text = timeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.94f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 } else {
                     Spacer(modifier = Modifier.width(1.dp))
                 }
 
                 if (isSaved) {
+                    Spacer(modifier = Modifier.width(4.dp))
                     Icon(
                         imageVector = Icons.Rounded.CheckCircle,
                         contentDescription = stringResource(R.string.label_saved),
@@ -1351,7 +1370,15 @@ fun EmptyOrErrorState(
     onSwitchOtherSection: () -> Unit,
     onOpenSnapchat: () -> Unit,
     modifier: Modifier = Modifier,
+    isCheckingActiveStories: Boolean = false,
+    onDeepCheckActiveStories: (() -> Unit)? = null,
+    onOpenWebSession: (() -> Unit)? = null,
 ) {
+    val showActiveStoriesChecking = !isError &&
+        activeSection == ContentSection.STORIES &&
+        activeStorySubSection == StorySubSection.ACTIVE &&
+        isCheckingActiveStories
+
     Card(
         modifier = modifier
             .fillMaxWidth()
@@ -1374,17 +1401,26 @@ fun EmptyOrErrorState(
                     .background(SpotlightGold.copy(alpha = 0.14f)),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    imageVector = if (isError) Icons.Rounded.CloudOff else Icons.Rounded.AutoAwesome,
-                    contentDescription = null,
-                    tint = SpotlightGold,
-                    modifier = Modifier.size(32.dp),
-                )
+                if (showActiveStoriesChecking) {
+                    CircularProgressIndicator(
+                        color = SpotlightGold,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(30.dp),
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (isError) Icons.Rounded.CloudOff else Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = SpotlightGold,
+                        modifier = Modifier.size(32.dp),
+                    )
+                }
             }
 
             Text(
                 text = when {
                     isError -> stringResource(R.string.state_error_title)
+                    showActiveStoriesChecking -> stringResource(R.string.story_sub_active)
                     activeSection == ContentSection.ALL -> stringResource(R.string.state_empty_all_title)
                     activeSection == ContentSection.POSTS -> stringResource(R.string.state_empty_posts_title)
                     activeStorySubSection == StorySubSection.PINNED -> stringResource(R.string.state_empty_pinned_title)
@@ -1399,6 +1435,7 @@ fun EmptyOrErrorState(
                 text = when {
                     isError -> errorMessage?.takeIf { it.isNotBlank() }
                         ?: stringResource(R.string.state_error_network)
+                    showActiveStoriesChecking -> stringResource(R.string.state_checking_active_stories, activeUsername)
                     activeSection == ContentSection.ALL -> stringResource(R.string.state_empty_all_subtitle, activeUsername)
                     activeSection == ContentSection.POSTS -> stringResource(R.string.state_empty_posts_subtitle, activeUsername)
                     activeStorySubSection == StorySubSection.PINNED -> stringResource(R.string.state_empty_pinned_subtitle, activeUsername)
@@ -1408,6 +1445,63 @@ fun EmptyOrErrorState(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
+
+            if (!isError &&
+                activeSection == ContentSection.STORIES &&
+                activeStorySubSection == StorySubSection.ACTIVE &&
+                !isCheckingActiveStories &&
+                onDeepCheckActiveStories != null
+            ) {
+                OutlinedButton(
+                    onClick = onDeepCheckActiveStories,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, SpotlightGold.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("deep_check_active_stories_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = SpotlightGold,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.action_deep_check_active_stories),
+                        color = SpotlightGold,
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+
+                if (onOpenWebSession != null) {
+                    Button(
+                        onClick = onOpenWebSession,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SpotlightGold,
+                            contentColor = ObsidianCanvas,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 50.dp)
+                            .testTag("open_interactive_web_session_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Language,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.action_open_interactive_web_session),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
 
             if (!isError && activeSection == ContentSection.STORIES && otherSubSectionCount > 0) {
                 Button(
@@ -1522,15 +1616,28 @@ fun DeveloperRightsFooter(
     ) {
         Surface(
             shape = RoundedCornerShape(50),
-            color = ObsidianCard.copy(alpha = 0.9f),
-            border = BorderStroke(1.dp, SpotlightGold.copy(alpha = 0.35f)),
+            color = ObsidianCard.copy(alpha = 0.94f),
+            border = BorderStroke(1.dp, SpotlightGold.copy(alpha = 0.45f)),
+            tonalElevation = 4.dp,
         ) {
-            Text(
-                text = stringResource(R.string.developer_rights_footer),
-                style = MaterialTheme.typography.labelMedium,
-                color = SpotlightGold,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
-            )
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Verified,
+                    contentDescription = null,
+                    tint = SpotlightGold,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = stringResource(R.string.developer_rights_footer),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = SpotlightGold,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
         }
     }
 }

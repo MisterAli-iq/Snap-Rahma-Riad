@@ -1,10 +1,15 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ArtistProfile
 import com.example.data.ContentSection
+import com.example.data.DownloadLocationConfig
+import com.example.data.DownloadLocationPreset
+import com.example.data.DownloadLocationStore
 import com.example.data.DownloadedMediaItem
 import com.example.data.MediaGallerySaver
 import com.example.data.MediaSortOrder
@@ -17,6 +22,7 @@ import com.example.data.SavedAccountsStore
 import com.example.data.SavedSnapchatAccount
 import com.example.data.SeamlessVideoMerger
 import com.example.data.SharedPostPayload
+import com.example.data.SnapchatCookieBridge
 import com.example.data.SnapchatLinkParser
 import com.example.data.SnapchatStoryRepository
 import com.example.data.StoriesPayload
@@ -80,6 +86,7 @@ data class StoriesUiState(
     val sortOrder: MediaSortOrder = MediaSortOrder.NEWEST,
     val isLoading: Boolean = true,
     val isRefreshing: Boolean = false,
+    val isCheckingActiveStories: Boolean = false,
     val errorMessage: String? = null,
     val isSelectionMode: Boolean = false,
     val selectedIds: List<String> = emptyList(),
@@ -88,11 +95,15 @@ data class StoriesUiState(
     val operationState: BatchOperationState = BatchOperationState.Idle,
     val isDownloadsOpen: Boolean = false,
     val isSettingsOpen: Boolean = false,
+    val isWebSessionOpen: Boolean = false,
+    val webSessionInitialUrl: String? = null,
+    val isWebSessionConnected: Boolean = false,
     val downloadedItems: List<DownloadedMediaItem> = emptyList(),
     val isLoadingDownloads: Boolean = false,
     val downloadsFilter: MediaFilter = MediaFilter.ALL,
     val downloadsViewerIndex: Int? = null,
-    val hideVideoWatermark: Boolean = true,
+    val downloadLocation: DownloadLocationConfig = DownloadLocationConfig(),
+    val showOnboardingGuide: Boolean = false,
 ) {
     val totalStoriesCount: Int
         get() = stories.size + pinnedStories.size
@@ -252,8 +263,15 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
     private val repository = SnapchatStoryRepository(context = application.applicationContext)
     private val cacheStore = StoryCacheStore(application.applicationContext)
     private val savedAccountsStore = SavedAccountsStore(application.applicationContext)
-    private val gallerySaver = MediaGallerySaver(application.applicationContext, repository.httpClient)
+    private val downloadLocationStore = DownloadLocationStore(application.applicationContext)
+    private val gallerySaver = MediaGallerySaver(
+        context = application.applicationContext,
+        httpClient = repository.httpClient,
+        locationStore = downloadLocationStore,
+    )
     private val videoMerger = SeamlessVideoMerger(application.applicationContext, gallerySaver)
+    private val onboardingPrefs = application.applicationContext
+        .getSharedPreferences(ONBOARDING_PREFS_NAME, Context.MODE_PRIVATE)
 
     private val _uiState = MutableStateFlow(StoriesUiState())
     val uiState: StateFlow<StoriesUiState> = _uiState.asStateFlow()
@@ -266,6 +284,7 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
     val lastUpdateCheckedAtMs: StateFlow<Long> = AppUpdateManager.lastCheckedAtMs
 
     private var activeFetchJob: Job? = null
+    private var activeWebFallbackJob: Job? = null
     private var activeBatchJob: Job? = null
     private var activeShareJob: Job? = null
     private var hasAutoSwitchedSection = false
@@ -285,6 +304,9 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
                 customLabel = pinned?.customName.orEmpty(),
             )
 
+            val webConnected = SnapchatCookieBridge.restoreSessionIfConnected(application.applicationContext)
+            val savedDownloadLocation = downloadLocationStore.load()
+            val shouldShowGuide = !onboardingPrefs.getBoolean(KEY_HAS_SEEN_ONBOARDING, false)
             _uiState.update {
                 it.copy(
                     activeUsername = startUsername,
@@ -292,6 +314,9 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
                     savedAccounts = saved,
                     recentAccounts = recent,
                     profile = initialProfile,
+                    isWebSessionConnected = webConnected,
+                    downloadLocation = savedDownloadLocation,
+                    showOnboardingGuide = shouldShowGuide,
                 )
             }
 
@@ -318,19 +343,27 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun loadStories(isRefresh: Boolean = true) {
+    fun loadStories(
+        isRefresh: Boolean = true,
+        extraSourceUrl: String? = null,
+    ) {
         val targetUsername = _uiState.value.activeUsername
         activeFetchJob?.cancel()
+        activeWebFallbackJob?.cancel()
         activeFetchJob = viewModelScope.launch {
             _uiState.update { state ->
                 state.copy(
                     isLoading = !isRefresh && !state.hasAnyContent,
                     isRefreshing = isRefresh,
+                    isCheckingActiveStories = false,
                     errorMessage = null,
                 )
             }
 
-            val result = repository.fetchAccountContent(targetUsername)
+            val result = repository.fetchAccountContent(
+                username = targetUsername,
+                extraSourceUrl = extraSourceUrl,
+            )
             if (_uiState.value.activeUsername != targetUsername) return@launch
 
             result.fold(
@@ -339,6 +372,7 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
                         expectedUsername = targetUsername,
                         incoming = payload,
                         clearLoading = true,
+                        replaceFromLiveFetch = true,
                     )
                     applyInitialTabSelectionIfNeeded()
                     _uiState.update { state ->
@@ -367,6 +401,48 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * Explicit on-demand deep check for 24-hour Active Stories (`القصص النشطة`).
+     * Never invoked automatically on cold start to avoid premature Chromium WebView startup.
+     */
+    fun deepCheckActiveStories() {
+        val targetUsername = _uiState.value.activeUsername
+        activeWebFallbackJob?.cancel()
+        activeWebFallbackJob = viewModelScope.launch {
+            _uiState.update { state ->
+                if (!state.activeUsername.equals(targetUsername, ignoreCase = true)) return@update state
+                state.copy(isCheckingActiveStories = true)
+            }
+            val webResult = repository.fetchActiveStoriesViaWebFallback(targetUsername)
+            if (!_uiState.value.activeUsername.equals(targetUsername, ignoreCase = true)) return@launch
+
+            var foundNewActive = false
+            webResult.onSuccess { webPayload ->
+                if (webPayload.stories.isNotEmpty() ||
+                    webPayload.pinnedStories.isNotEmpty() ||
+                    webPayload.posts.isNotEmpty()
+                ) {
+                    foundNewActive = webPayload.stories.isNotEmpty()
+                    mergePayloadIntoState(
+                        expectedUsername = targetUsername,
+                        incoming = webPayload,
+                        clearLoading = true,
+                    )
+                    applyInitialTabSelectionIfNeeded()
+                }
+            }
+            _uiState.update { state ->
+                if (!state.activeUsername.equals(targetUsername, ignoreCase = true)) return@update state
+                state.copy(isCheckingActiveStories = false)
+            }
+            if (!foundNewActive && _uiState.value.stories.isEmpty()) {
+                _events.emit(
+                    UiEvent.ShowMessage("لم يتم العثور على قصص نشطة عامة خلال آخر 24 ساعة. يمكنك لصق رابط الستوري (/t/...) مباشرة.")
+                )
+            }
+        }
+    }
+
     // --- Account Switcher & Saved / Pinned Accounts ---
 
     fun openAccountSwitcher() {
@@ -387,11 +463,22 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
         saveAccount: Boolean = false,
         pinAccount: Boolean = false,
         fromShareIntent: Boolean = false,
+        extraSourceUrl: String? = null,
+        preExtractedPayload: StoriesPayload? = null,
     ) {
-        val normalized = SnapchatLinkParser.normalizeUsername(rawInput)
+        val parsedInput = SnapchatLinkParser.parse(rawInput)
+        if (parsedInput is ParsedSnapchatInput.ShortShareLink || parsedInput is ParsedSnapchatInput.PostUrl) {
+            _uiState.update { it.copy(isAccountSwitcherOpen = false) }
+            handleIncomingSharedInput(rawInput)
+            return
+        }
+
+        val resolvedSourceUrl = extraSourceUrl ?: (parsedInput as? ParsedSnapchatInput.Profile)?.sourceUrl
+        val normalized = (parsedInput as? ParsedSnapchatInput.Profile)?.username
+            ?: SnapchatLinkParser.normalizeUsername(rawInput)
         if (normalized == null) {
             viewModelScope.launch {
-                _events.emit(UiEvent.ShowMessage("يرجى إدخال يوزر سناب شات صحيح أو رابط ملف شخصي", isError = true))
+                _events.emit(UiEvent.ShowMessage("يرجى إدخال يوزر سناب شات صحيح أو رابط حساب/ستوري", isError = true))
             }
             return
         }
@@ -423,6 +510,7 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
 
             hasAutoSwitchedSection = false
             activeFetchJob?.cancel()
+            activeWebFallbackJob?.cancel()
 
             _uiState.update { state ->
                 state.copy(
@@ -439,11 +527,16 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
                     stories = emptyList(),
                     pinnedStories = emptyList(),
                     posts = emptyList(),
-                    activeSection = ContentSection.ALL,
+                    activeSection = if (preExtractedPayload?.stories?.isNotEmpty() == true) {
+                        ContentSection.STORIES
+                    } else {
+                        ContentSection.ALL
+                    },
                     activeStorySubSection = StorySubSection.ACTIVE,
                     filter = MediaFilter.ALL,
                     isLoading = true,
                     isRefreshing = false,
+                    isCheckingActiveStories = false,
                     errorMessage = null,
                     isSelectionMode = false,
                     selectedIds = emptyList(),
@@ -463,7 +556,24 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
                 applyInitialTabSelectionIfNeeded()
             }
 
-            loadStories(isRefresh = cached != null)
+            // Immediately absorb any stories already captured while resolving a `/t/...` share link
+            if (preExtractedPayload != null &&
+                (preExtractedPayload.stories.isNotEmpty() ||
+                    preExtractedPayload.pinnedStories.isNotEmpty() ||
+                    preExtractedPayload.posts.isNotEmpty())
+            ) {
+                mergePayloadIntoState(
+                    expectedUsername = normalized,
+                    incoming = preExtractedPayload,
+                    clearLoading = true,
+                )
+                applyInitialTabSelectionIfNeeded()
+            }
+
+            loadStories(
+                isRefresh = cached != null || preExtractedPayload != null,
+                extraSourceUrl = resolvedSourceUrl,
+            )
 
             val toastMsg = when {
                 fromShareIntent -> "تم التبديل مؤقتاً إلى @$normalized — يمكنك تثبيته"
@@ -589,6 +699,7 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
                     switchToUsername(
                         rawInput = parsed.username,
                         fromShareIntent = true,
+                        extraSourceUrl = parsed.sourceUrl,
                     )
                 }
 
@@ -600,22 +711,32 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
                     _uiState.update {
                         it.copy(sharedPostState = SharedPostDialogState.Loading(parsed.url))
                     }
-                    val resolvedUrl = repository.resolveShortShareUrl(parsed.url)
-                    when (val resolvedParsed = SnapchatLinkParser.parseUrl(resolvedUrl)) {
+                    val resolved = repository.resolveShortShareLink(parsed.url)
+                    when (val resolvedParsed = SnapchatLinkParser.parseUrl(resolved.resolvedUrl)) {
                         is ParsedSnapchatInput.Profile -> {
                             _uiState.update { it.copy(sharedPostState = SharedPostDialogState.Hidden) }
                             switchToUsername(
                                 rawInput = resolvedParsed.username,
                                 fromShareIntent = true,
+                                extraSourceUrl = resolvedParsed.sourceUrl ?: resolved.resolvedUrl,
+                                preExtractedPayload = resolved.extractedPayload,
                             )
                         }
 
                         is ParsedSnapchatInput.PostUrl -> {
-                            loadSharedPostIntoPopup(resolvedParsed.url, resolvedParsed.hintUsername)
+                            loadSharedPostIntoPopup(
+                                url = resolvedParsed.url,
+                                hintUsername = resolvedParsed.hintUsername ?: resolved.detectedUsername,
+                                preResolvedPayload = resolved.extractedPayload,
+                            )
                         }
 
                         else -> {
-                            loadSharedPostIntoPopup(resolvedUrl, null)
+                            loadSharedPostIntoPopup(
+                                url = resolved.resolvedUrl,
+                                hintUsername = resolved.detectedUsername,
+                                preResolvedPayload = resolved.extractedPayload,
+                            )
                         }
                     }
                 }
@@ -646,13 +767,42 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private suspend fun loadSharedPostIntoPopup(url: String, hintUsername: String?) {
+    private suspend fun loadSharedPostIntoPopup(
+        url: String,
+        hintUsername: String?,
+        preResolvedPayload: StoriesPayload? = null,
+    ) {
         _uiState.update {
             it.copy(sharedPostState = SharedPostDialogState.Loading(url))
         }
-        val result = repository.fetchSharedPostMedia(url, hintUsername)
+        val result = repository.fetchSharedPostMedia(
+            rawUrl = url,
+            hintUsername = hintUsername,
+            preResolvedPayload = preResolvedPayload,
+        )
         result.fold(
             onSuccess = { payload ->
+                // If this shared link extracted active stories belonging to the currently open account,
+                // merge them directly into the account's Active Stories ("القصص النشطة") tab too!
+                if (payload.isStory && payload.items.isNotEmpty()) {
+                    val activeUser = _uiState.value.activeUsername
+                    val author = payload.authorUsername
+                    if (author == null || author.equals(activeUser, ignoreCase = true)) {
+                        mergePayloadIntoState(
+                            expectedUsername = activeUser,
+                            incoming = StoriesPayload(
+                                profile = _uiState.value.profile,
+                                stories = payload.items.map {
+                                    it.copy(
+                                        section = ContentSection.STORIES,
+                                        storySubSection = StorySubSection.ACTIVE,
+                                    )
+                                },
+                            ),
+                            clearLoading = true,
+                        )
+                    }
+                }
                 _uiState.update {
                     it.copy(sharedPostState = SharedPostDialogState.Loaded(payload))
                 }
@@ -662,12 +812,65 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
                     it.copy(
                         sharedPostState = SharedPostDialogState.Error(
                             sourceUrl = url,
-                            message = error.localizedMessage ?: "تعذّر استخراج الفيديو أو الصورة من الرابط المشارَك",
+                            message = error.localizedMessage ?: "تعذّر استخراج الستوري أو الفيديو من الرابط المشارَك",
                         )
                     )
                 }
             }
         )
+    }
+
+    fun downloadSharedItems(items: List<StoryItem>) {
+        if (items.isEmpty() || _uiState.value.operationState !is BatchOperationState.Idle) return
+        val locationName = _uiState.value.downloadLocation.displayTitle()
+        activeBatchJob = viewModelScope.launch {
+            var successCount = 0
+            val newlySaved = mutableSetOf<String>()
+            try {
+                items.forEachIndexed { idx, story ->
+                    _uiState.update {
+                        it.copy(
+                            operationState = BatchOperationState.Downloading(
+                                current = idx + 1,
+                                total = items.size,
+                            )
+                        )
+                    }
+                    runCatching {
+                        gallerySaver.saveStoryToGallery(
+                            story = story,
+                            hideVideoWatermark = false,
+                        )
+                    }.onSuccess {
+                        successCount++
+                        newlySaved.add(story.id)
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        savedIds = it.savedIds + newlySaved,
+                        operationState = BatchOperationState.Idle,
+                    )
+                }
+                if (successCount > 0) {
+                    refreshDownloads()
+                }
+                val msg = when {
+                    successCount == items.size && items.size == 1 ->
+                        "تم الحفظ في $locationName بجودة عالية"
+                    successCount == items.size ->
+                        "تم حفظ $successCount ستوري في $locationName بجودة عالية"
+                    successCount > 0 ->
+                        "تم حفظ $successCount من أصل ${items.size} ملف"
+                    else ->
+                        "فشل تنزيل الستوريات المحددة، يرجى المحاولة مرة أخرى"
+                }
+                _events.emit(UiEvent.ShowMessage(msg, isError = successCount == 0))
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(operationState = BatchOperationState.Idle) }
+                throw ce
+            }
+        }
     }
 
     fun dismissSharedPostDialog() {
@@ -685,6 +888,7 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
         incoming: StoriesPayload,
         clearLoading: Boolean,
         persistToCache: Boolean = true,
+        replaceFromLiveFetch: Boolean = false,
     ) {
         var snapshotToCache: StoriesPayload? = null
         _uiState.update { state ->
@@ -692,19 +896,42 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
                 return@update state
             }
 
+            val nowSec = System.currentTimeMillis() / 1000L
             val activeMap = LinkedHashMap<String, StoryItem>()
-            state.stories.forEach { activeMap[it.mediaUrl] = it }
-            incoming.stories.forEach { item ->
-                val existing = activeMap[item.mediaUrl]
-                activeMap[item.mediaUrl] = if (existing == null) item else pickRicherItem(existing, item)
-            }
+            // Always preserve unexpired active stories (including imported ones) across live refreshes
+            // until their 24-hour lifetime expires.
+            state.stories
+                .filterNot { it.isActiveStoryExpired(nowSec) }
+                .forEach { existing ->
+                    activeMap[existing.mediaUrl] = existing.copy(
+                        expiresAtSec = existing.resolvedActiveStoryExpirySec(nowSec),
+                    )
+                }
+            incoming.stories
+                .filterNot { it.isActiveStoryExpired(nowSec) }
+                .forEach { item ->
+                    val stamped = item.copy(
+                        section = ContentSection.STORIES,
+                        storySubSection = StorySubSection.ACTIVE,
+                        expiresAtSec = item.resolvedActiveStoryExpirySec(nowSec),
+                    )
+                    val existing = activeMap[stamped.mediaUrl]
+                    activeMap[stamped.mediaUrl] = if (existing == null) stamped else pickRicherItem(existing, stamped)
+                }
             val mergedActiveStories = activeMap.values.toList().mapIndexed { idx, item ->
-                item.copy(index = idx, section = ContentSection.STORIES, storySubSection = StorySubSection.ACTIVE)
+                item.copy(
+                    index = idx,
+                    section = ContentSection.STORIES,
+                    storySubSection = StorySubSection.ACTIVE,
+                    expiresAtSec = item.resolvedActiveStoryExpirySec(nowSec),
+                )
             }
             val activeUrls = mergedActiveStories.map { it.mediaUrl }.toSet()
 
             val pinnedMap = LinkedHashMap<String, StoryItem>()
-            state.pinnedStories.forEach { if (it.mediaUrl !in activeUrls) pinnedMap[it.mediaUrl] = it }
+            if (!replaceFromLiveFetch) {
+                state.pinnedStories.forEach { if (it.mediaUrl !in activeUrls) pinnedMap[it.mediaUrl] = it }
+            }
             incoming.pinnedStories.forEach { item ->
                 if (item.mediaUrl !in activeUrls) {
                     val existing = pinnedMap[item.mediaUrl]
@@ -717,7 +944,9 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
             val allStoryUrls = activeUrls + mergedPinnedStories.map { it.mediaUrl }
 
             val postMap = LinkedHashMap<String, StoryItem>()
-            state.posts.forEach { if (it.mediaUrl !in allStoryUrls) postMap[it.mediaUrl] = it }
+            if (!replaceFromLiveFetch) {
+                state.posts.forEach { if (it.mediaUrl !in allStoryUrls) postMap[it.mediaUrl] = it }
+            }
             incoming.posts.forEach { item ->
                 if (item.mediaUrl !in allStoryUrls) {
                     val existing = postMap[item.mediaUrl]
@@ -801,24 +1030,40 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
             existing.thumbnailUrl != existing.mediaUrl -> existing.thumbnailUrl
             else -> existing.thumbnailUrl
         }
+        val preferredTimestamp = when {
+            incomingIsStructured && !existingIsStructured && incoming.timestampSec > 0L -> incoming.timestampSec
+            existingIsStructured && !incomingIsStructured && existing.timestampSec > 0L -> existing.timestampSec
+            existing.timestampSec > 0L && incoming.timestampSec > 0L -> maxOf(existing.timestampSec, incoming.timestampSec)
+            existing.timestampSec > 0L -> existing.timestampSec
+            else -> incoming.timestampSec
+        }
+        val preferredExpiry = when {
+            existing.expiresAtSec > 0L && incoming.expiresAtSec > 0L -> maxOf(existing.expiresAtSec, incoming.expiresAtSec)
+            incoming.expiresAtSec > 0L -> incoming.expiresAtSec
+            else -> existing.expiresAtSec
+        }
         return existing.copy(
             id = if (incomingIsStructured && !existingIsStructured) incoming.id else existing.id,
             mediaType = preferredType,
             thumbnailUrl = preferredThumb,
-            timestampSec = if (existing.timestampSec > 0L) existing.timestampSec else incoming.timestampSec,
+            timestampSec = preferredTimestamp,
             durationSec = existing.durationSec ?: incoming.durationSec,
             title = existing.title?.takeIf { it.isNotBlank() && it != "منشور" && it != "فيديو" && it != "صورة" }
                 ?: incoming.title
                 ?: existing.title,
             viewCount = maxOf(existing.viewCount, incoming.viewCount),
+            expiresAtSec = preferredExpiry,
         )
     }
 
     fun selectSection(section: ContentSection) {
         hasAutoSwitchedSection = true
+        val nowSec = System.currentTimeMillis() / 1000L
         _uiState.update { state ->
-            if (state.activeSection == section) return@update state
+            val prunedStories = state.stories.filterNot { it.isActiveStoryExpired(nowSec) }
+            if (state.activeSection == section && prunedStories.size == state.stories.size) return@update state
             state.copy(
+                stories = prunedStories,
                 activeSection = section,
                 filter = MediaFilter.ALL,
                 isSelectionMode = false,
@@ -830,11 +1075,17 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectStorySubSection(subSection: StorySubSection) {
         hasAutoSwitchedSection = true
+        val nowSec = System.currentTimeMillis() / 1000L
         _uiState.update { state ->
-            if (state.activeSection == ContentSection.STORIES && state.activeStorySubSection == subSection) {
+            val prunedStories = state.stories.filterNot { it.isActiveStoryExpired(nowSec) }
+            if (state.activeSection == ContentSection.STORIES &&
+                state.activeStorySubSection == subSection &&
+                prunedStories.size == state.stories.size
+            ) {
                 return@update state
             }
             state.copy(
+                stories = prunedStories,
                 activeSection = ContentSection.STORIES,
                 activeStorySubSection = subSection,
                 filter = MediaFilter.ALL,
@@ -933,22 +1184,36 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(viewerIndex = null) }
     }
 
-    fun toggleHideVideoWatermark() {
-        val nextValue = !_uiState.value.hideVideoWatermark
-        _uiState.update { it.copy(hideVideoWatermark = nextValue) }
+    fun dismissOnboardingGuide() {
+        onboardingPrefs.edit().putBoolean(KEY_HAS_SEEN_ONBOARDING, true).apply()
+        _uiState.update { it.copy(showOnboardingGuide = false) }
+    }
+
+    fun openUsageGuide() {
+        _uiState.update { it.copy(showOnboardingGuide = true) }
+    }
+
+    fun selectDownloadLocationPreset(preset: DownloadLocationPreset) {
+        val updated = downloadLocationStore.setPreset(preset)
+        _uiState.update { it.copy(downloadLocation = updated) }
+        refreshDownloads()
         viewModelScope.launch {
-            val msg = if (nextValue) {
-                "تم تفعيل إخفاء يوزر الحساب في العرض والتنزيل"
-            } else {
-                "تم عرض الفيديو بالإطار الأصلي الكامل"
-            }
-            _events.emit(UiEvent.ShowMessage(msg))
+            _events.emit(UiEvent.ShowMessage("تم تغيير مكان حفظ التنزيلات إلى: ${updated.displayTitle()}"))
+        }
+    }
+
+    fun selectCustomDownloadFolder(treeUri: Uri) {
+        val updated = downloadLocationStore.setCustomFolder(treeUri)
+        _uiState.update { it.copy(downloadLocation = updated) }
+        refreshDownloads()
+        viewModelScope.launch {
+            _events.emit(UiEvent.ShowMessage("تم اختيار مجلد التنزيلات: ${updated.displayTitle()}"))
         }
     }
 
     fun downloadSingle(story: StoryItem) {
         if (_uiState.value.operationState !is BatchOperationState.Idle) return
-        val hideWatermark = _uiState.value.hideVideoWatermark
+        val locationName = _uiState.value.downloadLocation.displayTitle()
         activeBatchJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(operationState = BatchOperationState.Downloading(current = 1, total = 1))
@@ -956,7 +1221,7 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
             try {
                 gallerySaver.saveStoryToGallery(
                     story = story,
-                    hideVideoWatermark = hideWatermark,
+                    hideVideoWatermark = false,
                 )
                 _uiState.update {
                     it.copy(
@@ -965,7 +1230,7 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
                 refreshDownloads()
-                _events.emit(UiEvent.ShowMessage("تم الحفظ في المعرض بجودة عالية"))
+                _events.emit(UiEvent.ShowMessage("تم الحفظ في $locationName بجودة عالية"))
             } catch (ce: CancellationException) {
                 _uiState.update { it.copy(operationState = BatchOperationState.Idle) }
                 throw ce
@@ -987,7 +1252,7 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
         val items = state.selectedItemsInOrder
         if (items.isEmpty()) return
 
-        val hideWatermark = state.hideVideoWatermark
+        val locationName = state.downloadLocation.displayTitle()
         activeBatchJob = viewModelScope.launch {
             var successCount = 0
             val newlySaved = mutableSetOf<String>()
@@ -1004,7 +1269,7 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
                     runCatching {
                         gallerySaver.saveStoryToGallery(
                             story = story,
-                            hideVideoWatermark = hideWatermark,
+                            hideVideoWatermark = false,
                         )
                     }
                         .onSuccess {
@@ -1025,9 +1290,9 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
                 }
                 val msg = when {
                     successCount == items.size && items.size == 1 ->
-                        "تم الحفظ في المعرض بجودة عالية"
+                        "تم الحفظ في $locationName بجودة عالية"
                     successCount == items.size ->
-                        "تم حفظ $successCount ملف في المعرض بجودة عالية"
+                        "تم حفظ $successCount ملف في $locationName بجودة عالية"
                     successCount > 0 ->
                         "تم حفظ $successCount من أصل ${items.size} ملف"
                     else ->
@@ -1058,7 +1323,7 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        val hideWatermark = state.hideVideoWatermark
+        val locationName = state.downloadLocation.displayTitle()
         activeBatchJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -1075,7 +1340,7 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
             try {
                 videoMerger.mergeAndSaveVideos(
                     orderedVideos = orderedVideos,
-                    hideVideoWatermark = hideWatermark,
+                    hideVideoWatermark = false,
                     onProgress = { progress ->
                         _uiState.update {
                             it.copy(operationState = BatchOperationState.Merging(progress))
@@ -1093,7 +1358,7 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
                 refreshDownloads()
                 _events.emit(
                     UiEvent.ShowMessage(
-                        "تم دمج ${orderedVideos.size} فيديو في ملف واحد بدون قص وحفظه في المعرض"
+                        "تم دمج ${orderedVideos.size} فيديو في ملف واحد وحفظه في $locationName"
                     )
                 )
             } catch (ce: CancellationException) {
@@ -1150,6 +1415,171 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
 
     fun closeSettings() {
         _uiState.update { it.copy(isSettingsOpen = false) }
+    }
+
+    fun openWebSession(initialUrl: String? = null) {
+        _uiState.update {
+            it.copy(
+                isWebSessionOpen = true,
+                webSessionInitialUrl = initialUrl,
+                isSettingsOpen = false,
+                isDownloadsOpen = false,
+            )
+        }
+    }
+
+    fun closeWebSession() {
+        val connected = SnapchatCookieBridge.isSessionConnected(getApplication<Application>().applicationContext)
+        _uiState.update {
+            it.copy(
+                isWebSessionOpen = false,
+                webSessionInitialUrl = null,
+                isWebSessionConnected = connected,
+            )
+        }
+    }
+
+    fun onWebSessionCaptured(bundle: WebSessionCaptureBundle) {
+        val targetUsername = _uiState.value.activeUsername
+        _uiState.update {
+            it.copy(
+                isWebSessionOpen = false,
+                webSessionInitialUrl = null,
+                isWebSessionConnected = true,
+            )
+        }
+
+        viewModelScope.launch {
+            val rawParsed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                repository.parseLiveBrowserCapture(
+                    nextDataJson = bundle.nextDataJson,
+                    capturedChunks = bundle.capturedChunks,
+                    domMedia = bundle.domMedia,
+                    sniffedMediaUrls = bundle.sniffedMediaUrls,
+                    pageHtml = bundle.pageHtml,
+                    targetUsername = targetUsername,
+                    isDedicatedStoryPage = bundle.isDedicatedStoryPage,
+                    forceCapturedMediaAsActiveStories = bundle.importAsActiveStories,
+                )
+            }
+            val enriched = repository.enrichMissingTimestamps(rawParsed, allowHeadOnCaptured = true)
+            val nowSec = System.currentTimeMillis() / 1000L
+
+            // When importing from the Active Stories tab, guarantee captured media lands in Active Stories
+            // (with 24h persistence) and does not get diverted into Posts.
+            val parsed = if (bundle.importAsActiveStories) {
+                val existingPostUrls = _uiState.value.posts.map { it.mediaUrl }.toSet()
+                val existingPinnedUrls = _uiState.value.pinnedStories.map { it.mediaUrl }.toSet()
+                val promotedFromPosts = mutableListOf<StoryItem>()
+                val keptPosts = mutableListOf<StoryItem>()
+                enriched.posts.forEach { item ->
+                    val isNewlyCaptured = item.id.startsWith("cdn_") ||
+                        item.id.startsWith("dom_") ||
+                        item.id.startsWith("raw_")
+                    if (isNewlyCaptured &&
+                        item.mediaUrl !in existingPostUrls &&
+                        item.mediaUrl !in existingPinnedUrls
+                    ) {
+                        val activeItem = item.copy(
+                            section = ContentSection.STORIES,
+                            storySubSection = StorySubSection.ACTIVE,
+                            title = item.title?.takeUnless { it == "فيديو" || it == "صورة" },
+                            expiresAtSec = item.copy(
+                                section = ContentSection.STORIES,
+                                storySubSection = StorySubSection.ACTIVE,
+                            ).resolvedActiveStoryExpirySec(nowSec),
+                        )
+                        promotedFromPosts.add(activeItem)
+                    } else {
+                        keptPosts.add(item)
+                    }
+                }
+                val combinedActive = (enriched.stories + promotedFromPosts)
+                    .distinctBy { it.mediaUrl }
+                    .mapIndexed { idx, item ->
+                        item.copy(
+                            index = idx,
+                            section = ContentSection.STORIES,
+                            storySubSection = StorySubSection.ACTIVE,
+                            expiresAtSec = item.resolvedActiveStoryExpirySec(nowSec),
+                        )
+                    }
+                enriched.copy(
+                    stories = combinedActive,
+                    posts = keptPosts,
+                )
+            } else {
+                enriched.copy(
+                    stories = enriched.stories.map { item ->
+                        item.copy(expiresAtSec = item.resolvedActiveStoryExpirySec(nowSec))
+                    }
+                )
+            }
+
+            val importedActiveCount = parsed.stories.size
+            val allImported = parsed.stories + parsed.pinnedStories + parsed.posts
+            val importedTotalCount = allImported.size
+            val importedVideos = if (importedActiveCount > 0 && bundle.importAsActiveStories) {
+                parsed.stories.count { it.mediaType == MediaType.VIDEO }
+            } else {
+                allImported.count { it.mediaType == MediaType.VIDEO }
+            }
+            val importedPhotos = if (importedActiveCount > 0 && bundle.importAsActiveStories) {
+                parsed.stories.count { it.mediaType == MediaType.PHOTO }
+            } else {
+                allImported.count { it.mediaType == MediaType.PHOTO }
+            }
+
+            if (importedTotalCount > 0) {
+                mergePayloadIntoState(
+                    expectedUsername = targetUsername,
+                    incoming = parsed,
+                    clearLoading = true,
+                )
+                if (importedActiveCount > 0) {
+                    _uiState.update { state ->
+                        if (!state.activeUsername.equals(targetUsername, ignoreCase = true)) return@update state
+                        state.copy(
+                            activeSection = ContentSection.STORIES,
+                            activeStorySubSection = StorySubSection.ACTIVE,
+                            filter = MediaFilter.ALL,
+                        )
+                    }
+                    _events.emit(
+                        UiEvent.ShowMessage(
+                            "تمت إضافة $importedActiveCount قصة إلى القصص النشطة ($importedVideos فيديو، $importedPhotos صورة) وستبقى لحين انتهاء مدتها"
+                        )
+                    )
+                } else {
+                    _uiState.update { state ->
+                        if (!state.activeUsername.equals(targetUsername, ignoreCase = true)) return@update state
+                        val shouldSwitchToAll = state.activeSection == ContentSection.STORIES &&
+                            state.activeStorySubSection == StorySubSection.ACTIVE &&
+                            state.stories.isEmpty()
+                        state.copy(
+                            activeSection = if (shouldSwitchToAll) ContentSection.ALL else state.activeSection,
+                            filter = MediaFilter.ALL,
+                        )
+                    }
+                    _events.emit(
+                        UiEvent.ShowMessage(
+                            "تم استيراد $importedVideos فيديو و $importedPhotos صورة وترتيب الأحدث أولاً"
+                        )
+                    )
+                }
+            } else {
+                _events.emit(UiEvent.ShowMessage("تم حفظ جلسة سناب ويب، جاري تحديث القصص الآن…"))
+                loadStories(isRefresh = true)
+            }
+        }
+    }
+
+    fun clearWebSession() {
+        SnapchatCookieBridge.clearSession(getApplication<Application>().applicationContext)
+        _uiState.update { it.copy(isWebSessionConnected = false) }
+        viewModelScope.launch {
+            _events.emit(UiEvent.ShowMessage("تم مسح جلسة سناب ويب وملفات الارتباط"))
+        }
     }
 
     fun checkForUpdatesManually() {
@@ -1212,10 +1642,15 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
                         downloadsViewerIndex = adjustedIndex,
                     )
                 }
-                _events.emit(UiEvent.ShowMessage("تم حذف الملف من المعرض"))
+                _events.emit(UiEvent.ShowMessage("تم حذف الملف بنجاح"))
             } else {
                 _events.emit(UiEvent.ShowMessage("تعذّر حذف الملف", isError = true))
             }
         }
+    }
+
+    companion object {
+        private const val ONBOARDING_PREFS_NAME = "app_onboarding_prefs"
+        private const val KEY_HAS_SEEN_ONBOARDING = "has_seen_onboarding_v1"
     }
 }

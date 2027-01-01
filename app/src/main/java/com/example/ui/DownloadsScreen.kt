@@ -387,6 +387,17 @@ private fun DownloadedGridTile(
                 .fillMaxWidth()
                 .padding(horizontal = 4.dp, vertical = 2.dp),
         ) {
+            val relDate = TimeFormatter.formatRelativeArabic(item.dateAddedSec)
+            if (relDate.isNotBlank()) {
+                Text(
+                    text = relDate,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    color = Color.White.copy(alpha = 0.9f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()

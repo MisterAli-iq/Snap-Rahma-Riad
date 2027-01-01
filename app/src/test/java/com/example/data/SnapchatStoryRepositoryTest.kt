@@ -467,4 +467,229 @@ class SnapchatStoryRepositoryTest {
         assertTrue(ids.contains("W7_ElBentElAnida"))
         assertTrue(ids.contains("W7_LahaBlooms2026"))
     }
+
+    @Test
+    fun `extracts active stories from loose RSC snapList even when earlier snap is invalid or reordered`() {
+        val html = """
+            <html><body>
+            <script>self.__next_f.push([1,"{\"snapList\":[{\"snapId\":\"bad\",\"snapUrls\":{\"mediaUrl\":\"https://static.snapchat.com/favicon.svg\"}},{\"snapId\":\"good_2\",\"snapMediaType\":\"VIDEO\",\"createTime\":\"2026-12-31T12:00:00Z\",\"snapUrls\":{\"mediaUrl\":\"https://bolt-gcdn.sc-cdn.net/3/SecondSnap.1034.IRZXSOY?uc=8\"}},{\"snapId\":\"good_1\",\"snapMediaType\":\"IMAGE\",\"createTime\":\"2026-12-31T10:00:00Z\",\"snapUrls\":{\"mediaUrl\":\"https://cf-st.sc-cdn.net/d/FirstSnap.400.ABC?uc=8\"}}]}"])</script>
+            </body></html>
+        """.trimIndent()
+
+        val payload = repo.parseHtmlDocument(html, targetUsername = "rahmariad")
+        assertNotNull(payload)
+        payload!!
+
+        assertEquals(2, payload.stories.size)
+        assertTrue(payload.stories.any { it.mediaUrl.contains("FirstSnap.400.ABC") && it.mediaType == MediaType.PHOTO })
+        assertTrue(payload.stories.any { it.mediaUrl.contains("SecondSnap.1034.IRZXSOY") && it.mediaType == MediaType.VIDEO })
+        assertTrue(payload.stories.all { it.timestampSec > 0L })
+    }
+
+    @Test
+    fun `parses active stories from live browser capture chunks for any target username`() {
+        val payload = repo.parseLiveBrowserCapture(
+            nextDataJson = """
+            {
+              "props": {
+                "pageProps": {
+                  "linkPreview": {
+                    "story": {
+                      "snapItems": [
+                        {
+                          "snapId": "lp_1",
+                          "snapMediaType": "VIDEO",
+                          "boltMedia": {
+                            "mediaUrl": "https://bolt-gcdn.sc-cdn.net/3/LinkPreviewStory.1034.IRZXSOY?uc=8"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+            """.trimIndent(),
+            capturedChunks = listOf(
+                """{"profileStory":{"snapList":[{"snapId":"xhr_1","snapMediaType":0,"snapUrls":{"url":"https://cf-st.sc-cdn.net/d/XhrStoryPhoto.400.XYZ?uc=8"}}]}}"""
+            ),
+            domMedia = emptyList(),
+            sniffedMediaUrls = listOf(
+                SniffedCdnUrl(
+                    url = "https://bolt-gcdn.sc-cdn.net/3/SniffedStoryClip.1034.IRZXSOY?uc=8",
+                    isVideo = true,
+                    isFromStoryContext = true,
+                )
+            ),
+            pageHtml = null,
+            targetUsername = "testcreator",
+            isDedicatedStoryPage = true,
+        )
+
+        assertEquals("testcreator", payload.profile.username)
+        assertEquals(3, payload.stories.size)
+        assertTrue(payload.stories.any { it.mediaUrl.contains("LinkPreviewStory") })
+        assertTrue(payload.stories.any { it.mediaUrl.contains("XhrStoryPhoto") })
+        assertTrue(payload.stories.any { it.mediaUrl.contains("SniffedStoryClip") })
+    }
+
+    @Test
+    fun `extracts canonical, og url, and meta refresh redirect targets from short t share HTML`() {
+        val canonicalHtml = """
+            <html><head>
+            <link rel="canonical" href="https://www.snapchat.com/add/rahmariad?share_id=Wq5Zpt8A&amp;locale=ar-EG" />
+            </head><body></body></html>
+        """.trimIndent()
+        assertEquals(
+            "https://www.snapchat.com/add/rahmariad?share_id=Wq5Zpt8A&locale=ar-EG",
+            repo.extractRedirectOrCanonicalUrlFromHtml(canonicalHtml, "https://snapchat.com/t/Wq5Zpt8A"),
+        )
+
+        val metaRefreshHtml = """
+            <html><head>
+            <meta http-equiv="refresh" content="0;url=https://story.snapchat.com/s/rahmariad" />
+            </head><body></body></html>
+        """.trimIndent()
+        assertEquals(
+            "https://story.snapchat.com/s/rahmariad",
+            repo.extractRedirectOrCanonicalUrlFromHtml(metaRefreshHtml, "https://snapchat.com/t/Wq5Zpt8A"),
+        )
+
+        val jsRedirectHtml = """
+            <html><body><script>window.location.replace("https://www.snapchat.com/p/story123/snap456");</script></body></html>
+        """.trimIndent()
+        assertEquals(
+            "https://www.snapchat.com/p/story123/snap456",
+            repo.extractRedirectOrCanonicalUrlFromHtml(jsRedirectHtml, "https://snapchat.com/t/Wq5Zpt8A"),
+        )
+    }
+
+    @Test
+    fun `extracts publish timestamps for photos from parent highlight metadata, nearby JSON, and HTTP Last-Modified headers`() {
+        val html = """
+            <html><body>
+            <script id="__NEXT_DATA__" type="application/json">
+            {
+              "props": {
+                "pageProps": {
+                  "curatedHighlights": [
+                    {
+                      "storyId": {"value": "W7_PhotoHighlight1"},
+                      "storyTitle": {"value": "جلسة تصوير"},
+                      "creationTimestampMs": 1766900000000,
+                      "snapList": [
+                        {
+                          "snapId": {"value": "ph_1"},
+                          "snapMediaType": 0,
+                          "snapUrls": {"mediaUrl": "https://cf-st.sc-cdn.net/d/highlight_photo_1.jpg"}
+                        }
+                      ]
+                    },
+                    {
+                      "storyId": {"value": "W7_CoverHighlight2"},
+                      "storyTitle": {"value": "ألبوم صور"},
+                      "uploadDate": "2026-12-29T12:00:00Z",
+                      "thumbnailUrl": {"value": "https://cf-st.sc-cdn.net/d/cover_photo_2.jpg"}
+                    }
+                  ]
+                }
+              }
+            }
+            </script>
+            <script>{"uploadDateMs":1767000000000,"url":"https://cf-st.sc-cdn.net/d/raw_photo_with_nearby_ts.jpg"}</script>
+            </body></html>
+        """.trimIndent()
+
+        val payload = repo.parseHtmlDocument(html)
+        assertNotNull(payload)
+        payload!!
+
+        assertEquals(2, payload.pinnedStories.size)
+        assertEquals(1766900000L, payload.pinnedStories[0].timestampSec)
+        assertTrue(payload.pinnedStories[1].timestampSec > 1_766_000_000L)
+
+        val rawPhoto = payload.posts.firstOrNull { it.mediaUrl.contains("raw_photo_with_nearby_ts.jpg") }
+        assertNotNull(rawPhoto)
+        assertEquals(MediaType.PHOTO, rawPhoto!!.mediaType)
+        assertEquals(1767000000L, rawPhoto.timestampSec)
+
+        // Verify RFC-1123 Last-Modified CDN header date parsing
+        val parsedHttpDate = repo.parseHttpDateSec("Wed, 30 Dec 2026 14:30:00 GMT")
+        assertTrue(parsedHttpDate > 1_798_000_000L)
+    }
+
+    @Test
+    fun `preserves capture timestamps on live browser videos and photos so newest items sort first`() {
+        val payload = repo.parseLiveBrowserCapture(
+            nextDataJson = null,
+            capturedChunks = emptyList(),
+            domMedia = listOf(
+                DomMediaEntry(
+                    mediaUrl = "https://cf-st.sc-cdn.net/d/captured_photo_new?bo=Eg0aABoA&uc=8",
+                    thumbnailUrl = "https://cf-st.sc-cdn.net/d/captured_photo_new?bo=Eg0aABoA&uc=8",
+                    isVideo = false,
+                    title = null,
+                    isStoryHint = true,
+                    capturedAtSec = 1798800500L,
+                )
+            ),
+            sniffedMediaUrls = listOf(
+                SniffedCdnUrl(
+                    url = "https://cf-st.sc-cdn.net/d/captured_video_newest?bo=Eg0aABoA&uc=8",
+                    isVideo = true,
+                    isFromStoryContext = true,
+                    capturedAtSec = 1798800900L,
+                )
+            ),
+            pageHtml = null,
+            targetUsername = "rahmariad",
+            isDedicatedStoryPage = true,
+        )
+
+        assertEquals(2, payload.stories.size)
+        assertTrue(payload.stories.all { it.timestampSec > 0L })
+        assertTrue(payload.stories.any { it.mediaType == MediaType.PHOTO && it.timestampSec == 1798800500L })
+        assertTrue(payload.stories.any { it.mediaType == MediaType.VIDEO && it.timestampSec == 1798800900L })
+    }
+
+    @Test
+    fun `routes Active Stories tab browser captures to active stories instead of posts and sets 24h expiry`() {
+        val nowSec = System.currentTimeMillis() / 1000L
+        val payload = repo.parseLiveBrowserCapture(
+            nextDataJson = null,
+            capturedChunks = emptyList(),
+            domMedia = listOf(
+                DomMediaEntry(
+                    mediaUrl = "https://cf-st.sc-cdn.net/d/story_tab_photo_1?bo=Eg0aABoA&uc=8",
+                    thumbnailUrl = "https://cf-st.sc-cdn.net/d/story_tab_photo_1?bo=Eg0aABoA&uc=8",
+                    isVideo = false,
+                    title = null,
+                    isStoryHint = false,
+                    capturedAtSec = nowSec - 600L,
+                )
+            ),
+            sniffedMediaUrls = listOf(
+                SniffedCdnUrl(
+                    url = "https://cf-st.sc-cdn.net/d/story_tab_video_1?bo=Eg0aABoA&uc=8",
+                    isVideo = true,
+                    isFromStoryContext = false,
+                    capturedAtSec = nowSec - 300L,
+                )
+            ),
+            pageHtml = null,
+            targetUsername = "rahmariad",
+            isDedicatedStoryPage = false,
+            forceCapturedMediaAsActiveStories = true,
+        )
+
+        assertEquals(2, payload.stories.size)
+        assertTrue(payload.posts.isEmpty())
+        assertTrue(payload.stories.all { it.section == ContentSection.STORIES && it.storySubSection == StorySubSection.ACTIVE })
+        assertTrue(payload.stories.all { it.expiresAtSec > nowSec })
+        assertTrue(payload.stories.none { it.isActiveStoryExpired(nowSec) })
+        assertTrue(payload.stories.all { it.isActiveStoryExpired(nowSec + StoryItem.ACTIVE_STORY_LIFETIME_SEC + 10L) })
+    }
 }
+
+
+

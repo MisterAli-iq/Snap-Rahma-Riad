@@ -28,9 +28,9 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DownloadForOffline
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SwitchAccount
 import androidx.compose.material3.Badge
@@ -69,6 +69,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.ContentSection
+import com.example.data.DownloadLocationPreset
 import com.example.data.DownloadedMediaItem
 import com.example.data.StoryItem
 import com.example.data.StorySubSection
@@ -111,7 +112,9 @@ fun RahmaStoriesScreen(
     }
 
     fun runWithGalleryWriteAccess(action: () -> Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+            uiState.downloadLocation.preset == DownloadLocationPreset.CUSTOM_FOLDER
+        ) {
             action()
         } else {
             val granted = ContextCompat.checkSelfPermission(
@@ -254,20 +257,40 @@ fun RahmaStoriesScreen(
                             )
                             Spacer(modifier = Modifier.size(8.dp))
                         } else {
-                            if (visibleStories.isNotEmpty()) {
-                                IconButton(
-                                    onClick = { viewModel.toggleSelectionMode() },
-                                    modifier = Modifier.testTag("toggle_selection_mode_button"),
+                            // Interactive Snapchat Web Session button (placed next to Switch Account)
+                            IconButton(
+                                onClick = {
+                                    val targetUrl = if (uiState.activeSection == ContentSection.STORIES &&
+                                        uiState.activeStorySubSection == StorySubSection.ACTIVE
+                                    ) {
+                                        "https://story.snapchat.com/s/${uiState.activeUsername}"
+                                    } else {
+                                        "https://www.snapchat.com/@${uiState.activeUsername}"
+                                    }
+                                    viewModel.openWebSession(targetUrl)
+                                },
+                                modifier = Modifier.testTag("open_web_session_top_button"),
+                            ) {
+                                BadgedBox(
+                                    badge = {
+                                        if (uiState.isWebSessionConnected) {
+                                            Badge(containerColor = SpotlightGold)
+                                        }
+                                    },
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.CheckCircle,
-                                        contentDescription = stringResource(R.string.action_select),
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        imageVector = Icons.Rounded.Language,
+                                        contentDescription = stringResource(R.string.action_web_session_top),
+                                        tint = if (uiState.isWebSessionConnected) {
+                                            SpotlightGold
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
                                     )
                                 }
                             }
 
-                            // Temporary Snapchat Username Switcher button (replaces old Snapchat Browser button)
+                            // Temporary Snapchat Username Switcher button
                             IconButton(
                                 onClick = viewModel::openAccountSwitcher,
                                 modifier = Modifier.testTag("switch_username_button"),
@@ -529,6 +552,11 @@ fun RahmaStoriesScreen(
                                         onSwitchOtherStorySubSection = { viewModel.selectStorySubSection(otherStorySubSection) },
                                         onSwitchOtherSection = { viewModel.selectSection(otherSection) },
                                         onOpenSnapchat = ::openSnapchatProfile,
+                                        isCheckingActiveStories = uiState.isCheckingActiveStories,
+                                        onDeepCheckActiveStories = { viewModel.deepCheckActiveStories() },
+                                        onOpenWebSession = {
+                                            viewModel.openWebSession("https://story.snapchat.com/s/${uiState.activeUsername}")
+                                        },
                                     )
                                 }
                             }
@@ -567,7 +595,7 @@ fun RahmaStoriesScreen(
 
         // Bottom Selection Action Bar: "تنزيل المحدد" beside "دمج وتنزيل"
         SelectionBottomActionBar(
-            visible = hasSelection && uiState.viewerIndex == null && !uiState.isDownloadsOpen && !uiState.isSettingsOpen,
+            visible = hasSelection && uiState.viewerIndex == null && !uiState.isDownloadsOpen && !uiState.isSettingsOpen && !uiState.isWebSessionOpen,
             selectedCount = uiState.selectedIds.size,
             selectedVideoCount = uiState.selectedVideosInOrder.size,
             onDownloadSelected = {
@@ -601,8 +629,6 @@ fun RahmaStoriesScreen(
                     },
                     onToggleSelect = viewModel::toggleItemSelection,
                     onShareStory = ::shareStory,
-                    hideVideoWatermark = uiState.hideVideoWatermark,
-                    onToggleHideVideoWatermark = viewModel::toggleHideVideoWatermark,
                 )
             }
         }
@@ -657,13 +683,13 @@ fun RahmaStoriesScreen(
             }
         }
 
-        // Settings Screen ("الإعدادات") with Collapsible App Updates Section
+        // Settings Screen ("الإعدادات") with Download Location, Updates & Developer Rights
         if (uiState.isSettingsOpen) {
             SettingsScreen(
                 updateState = updateState,
                 autoCheckUpdatesEnabled = autoCheckUpdatesEnabled,
                 lastCheckedAtMs = lastUpdateCheckedAtMs,
-                hideVideoWatermark = uiState.hideVideoWatermark,
+                downloadLocation = uiState.downloadLocation,
                 onClose = viewModel::closeSettings,
                 onCheckForUpdates = viewModel::checkForUpdatesManually,
                 onDownloadUpdate = { release ->
@@ -673,8 +699,23 @@ fun RahmaStoriesScreen(
                     AppUpdateManager.openReleasesPage(context, url)
                 },
                 onToggleAutoCheckUpdates = viewModel::setAutoCheckUpdates,
-                onToggleHideVideoWatermark = viewModel::toggleHideVideoWatermark,
+                onSelectDownloadLocationPreset = viewModel::selectDownloadLocationPreset,
+                onSelectCustomDownloadFolder = viewModel::selectCustomDownloadFolder,
+                onOpenUsageGuide = viewModel::openUsageGuide,
                 modifier = Modifier.zIndex(6f),
+            )
+        }
+
+        // Interactive Snapchat Web Session & Live Story Capture Screen
+        if (uiState.isWebSessionOpen) {
+            SnapchatWebSessionScreen(
+                activeUsername = uiState.activeUsername,
+                initialUrl = uiState.webSessionInitialUrl,
+                isSessionConnected = uiState.isWebSessionConnected,
+                onClose = viewModel::closeWebSession,
+                onClearSession = viewModel::clearWebSession,
+                onImportCaptured = viewModel::onWebSessionCaptured,
+                modifier = Modifier.zIndex(7f),
             )
         }
 
@@ -734,15 +775,23 @@ fun RahmaStoriesScreen(
             state = uiState.sharedPostState,
             savedIds = uiState.savedIds,
             imageLoader = imageLoader,
-            hideVideoWatermark = uiState.hideVideoWatermark,
-            onToggleHideVideoWatermark = viewModel::toggleHideVideoWatermark,
             onDismiss = viewModel::dismissSharedPostDialog,
             onRetry = viewModel::retrySharedPost,
             onDownloadItem = { item ->
                 runWithGalleryWriteAccess { viewModel.downloadSingle(item) }
             },
+            onDownloadAll = { items ->
+                runWithGalleryWriteAccess { viewModel.downloadSharedItems(items) }
+            },
             onViewAuthorAccount = viewModel::openSharedPostAuthorTemporarily,
         )
+
+        // First-launch Usage Guide & Developer Rights Dialog
+        if (uiState.showOnboardingGuide) {
+            OnboardingGuideDialog(
+                onDismiss = viewModel::dismissOnboardingGuide,
+            )
+        }
 
         // Progress overlay during download or seamless video merge
         BatchOperationDialog(
