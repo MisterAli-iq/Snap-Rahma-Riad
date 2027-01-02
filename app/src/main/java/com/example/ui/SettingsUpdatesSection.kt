@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.NewReleases
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SystemUpdate
@@ -274,6 +275,17 @@ fun SettingsUpdatesSection(
                                 color = MistInk,
                                 modifier = Modifier.testTag("updates_last_checked_text"),
                             )
+                            Text(
+                                text = stringResource(
+                                    R.string.updates_repo_active_line,
+                                    AppUpdateManager.DEFAULT_REPO_SLUG,
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MistInk,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("updates_repo_active_text"),
+                            )
                         }
                     }
 
@@ -398,7 +410,9 @@ fun SettingsUpdatesSection(
                                         )
                                     }
                                     OutlinedButton(
-                                        onClick = { onOpenReleasesPage(AppUpdateManager.RELEASES_PAGE_URL) },
+                                        onClick = {
+                                            onOpenReleasesPage(AppUpdateManager.RELEASES_PAGE_URL)
+                                        },
                                         shape = RoundedCornerShape(12.dp),
                                         border = BorderStroke(1.dp, SpotlightGold.copy(alpha = 0.55f)),
                                         modifier = Modifier
@@ -425,6 +439,104 @@ fun SettingsUpdatesSection(
 
                         AppUpdateCheckState.Idle,
                         AppUpdateCheckState.Checking -> Unit
+                    }
+
+                    HorizontalDivider(color = ObsidianOutline.copy(alpha = 0.55f))
+
+                    // Read-only official GitHub Releases link card (view releases only, not editable)
+                    Surface(
+                        onClick = { onOpenReleasesPage(AppUpdateManager.RELEASES_PAGE_URL) },
+                        shape = RoundedCornerShape(16.dp),
+                        color = ObsidianElevated.copy(alpha = 0.7f),
+                        border = BorderStroke(1.dp, SpotlightGold.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .testTag("updates_releases_link_card"),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Link,
+                                    contentDescription = null,
+                                    tint = SpotlightGold,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.updates_repo_readonly_title),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.updates_repo_readonly_subtitle),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MistInk,
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    contentDescription = stringResource(R.string.action_view_releases),
+                                    tint = SpotlightGold,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = ObsidianCanvas.copy(alpha = 0.75f),
+                                border = BorderStroke(1.dp, ObsidianOutline.copy(alpha = 0.7f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = AppUpdateManager.RELEASES_PAGE_URL,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SpotlightGold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                                        .testTag("updates_readonly_url_text"),
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = { onOpenReleasesPage(AppUpdateManager.RELEASES_PAGE_URL) },
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, SpotlightGold.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("updates_view_releases_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    contentDescription = null,
+                                    tint = SpotlightGold,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.action_view_releases),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = SpotlightGold,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
                     }
 
                     HorizontalDivider(color = ObsidianOutline.copy(alpha = 0.55f))

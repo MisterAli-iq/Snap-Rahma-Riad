@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">ستوريات رحمة رياض</string>
+    <string name="app_name">✪•Snap RahmaRiad</string>
     <string name="artist_name">رحمة رياض</string>
     <string name="artist_handle">@rahmariad</string>
     <string name="artist_badge">الحساب الرسمي على سناب شات</string>
@@ -86,6 +86,7 @@
     <string name="action_browse_stories">تصفح الستوريات (%1$d)</string>
     <string name="developer_rights_badge">✪Mister Ali</string>
     <string name="developer_rights_footer">جميع الحقوق محفوظة • تطوير ✪Mister Ali</string>
+    <string name="action_move_to_highlights">نقل إلى أبرز القصص</string>
 
     <string name="label_video">فيديو</string>
     <string name="label_photo">صورة</string>
@@ -161,6 +162,10 @@
     <string name="settings_auto_check_updates_subtitle">فحص هادئ في الخلفية كل 30 دقيقة عند فتح التطبيق</string>
     <string name="action_expand">توسيع</string>
     <string name="action_collapse">طي</string>
+    <string name="updates_repo_active_line">المستودع الرسمي: github.com/%1$s</string>
+    <string name="updates_repo_readonly_title">صفحة الإصدارات الرسمية (GitHub)</string>
+    <string name="updates_repo_readonly_subtitle">رابط ثابت للعرض فقط — اضغط للدخول ومشاهدة جميع الإصدارات</string>
+    <string name="action_view_releases">عرض الإصدارات على GitHub</string>
 
     <string name="settings_web_session_title">جلسة سناب ويب (القصص النشطة)</string>
     <string name="settings_web_session_subtitle">ربط جلستك في سناب ويب لجلب القصص النشطة والفيديوهات والصور مباشرة</string>
@@ -180,6 +185,11 @@
     <string name="action_web_session_save_and_refresh">حفظ الجلسة وتحديث القصص</string>
     <string name="web_session_renderer_recovered_title">تمت استعادة محرك المتصفح بأمان</string>
     <string name="web_session_renderer_recovered_subtitle">اضغط إعادة المحاولة لإعادة تحميل الصفحة بدون التأثير على التطبيق.</string>
+    <string name="web_session_bad_request_title">تعذّر فتح الصفحة (رمز %1$d - Bad Request)</string>
+    <string name="web_session_bad_request_subtitle">رفض خادم سناب شات الطلب بسبب ملفات ارتباط قديمة أو توافق الرابط. يمكنك مسح الكوكيز وإعادة المحاولة أو فتح الصفحة البديلة.</string>
+    <string name="action_web_session_clear_cookies_retry">مسح الكوكيز وإعادة المحاولة</string>
+    <string name="action_web_session_try_alternate">تجربة الصفحة البديلة</string>
+    <string name="action_web_session_open_external">فتح في المتصفح الخارجي</string>
 
     <string name="action_web_session_top">جلسة سناب ويب</string>
 
@@ -196,19 +206,59 @@
     <string name="settings_usage_guide_title">تعليمات الاستخدام</string>
     <string name="settings_usage_guide_subtitle">عرض دليل الاستخدام السريع ومزايا التطبيق</string>
     <string name="settings_developer_rights_title">تطوير وتصميم ✪Mister Ali</string>
-    <string name="settings_developer_rights_subtitle">جميع الحقوق محفوظة لتطبيق ستوريات رحمة رياض • ✪Mister Ali</string>
+    <string name="settings_developer_rights_subtitle">جميع الحقوق محفوظة لتطبيق ✪•Snap RahmaRiad • ✪Mister Ali</string>
     <string name="settings_developer_version_line">الإصدار الحالي: v%1$s (البناء %2$d)</string>
 
-    <string name="onboarding_title">مرحباً بك في ستوريات رحمة رياض</string>
-    <string name="onboarding_subtitle">دليل سريع لأهم المزايا وطريقة الاستخدام</string>
-    <string name="onboarding_developer_credit">تطوير ✪Mister Ali • v%1$s</string>
-    <string name="onboarding_step_web_title">جلب القصص النشطة عبر جلسة سناب ويب</string>
-    <string name="onboarding_step_web_body">اضغط على أيقونة الكرة الأرضية في الأعلى بجانب تغيير الحساب، ثم افتح تبويب "القصص النشطة" واضغط "استيراد وعرض الآن" لتُضاف مباشرة إلى القصص النشطة وتبقى حتى انتهاء مدتها (24 ساعة).</string>
-    <string name="onboarding_step_select_title">التحديد المتعدد والدمج والتنزيل</string>
-    <string name="onboarding_step_select_body">اضغط مطوّلاً على أي صورة أو فيديو لتفعيل وضع التحديد، ثم اختر عدة مقاطع لتنزيلها دفعة واحدة أو دمج الفيديوهات في فيديو واحد بجودة عالية.</string>
-    <string name="onboarding_step_accounts_title">تبديل الحسابات وروابط سناب المباشرة</string>
-    <string name="onboarding_step_accounts_body">استخدم زر تغيير الحساب في الأعلى لتصفح أي يوزر سناب شات أو لصق رابط ستوري مباشر (/t/...) وتثبيت حسابك المفضّل.</string>
+    <string name="onboarding_title">مرحباً بك في ✪•Snap RahmaRiad</string>
+    <string name="onboarding_subtitle">دليل احترافي شامل لأحدث مزايا التطبيق وطريقة الاستخدام المثلى</string>
+    <string name="onboarding_developer_credit">تطوير ✪Mister Ali • الإصدار v%1$s</string>
+    <string name="onboarding_step_web_title">جلب القصص النشطة عبر متصفح سناب التفاعلي</string>
+    <string name="onboarding_step_web_body">اضغط على أيقونة الكرة الأرضية أعلى الشاشة بجانب تغيير الحساب، ثم انتقل إلى تبويب «القصص النشطة» واضغط «استيراد وعرض الآن». تُضاف العناصر مباشرة إلى القصص النشطة مع معالجة تلقائية ذكية لرسائل الخطأ (Bad Request) ومسح الكوكيز عند الحاجة.</string>
+    <string name="onboarding_step_highlights_title">نقل القصص النشطة إلى أبرز القصص بشكل دائم</string>
+    <string name="onboarding_step_highlights_body">اضغط مطوّلاً على أي قصة داخل «القصص النشطة» وحدد العناصر المطلوبة، ثم اضغط زر «نقل إلى أبرز القصص». تُحفظ هذه العناصر بشكل دائم لكل حساب ولا تختفي بعد 24 ساعة أو عند تحديث المحتوى.</string>
+    <string name="onboarding_step_clean_media_title">أعلى جودة أصلية بدون علامة مائية</string>
+    <string name="onboarding_step_clean_media_body">يختار التطبيق تلقائياً النسخ الأصلية النظيفة من خوادم سناب شات بدلاً من النسخ المدموجة بيوزر الحساب متى توفّرت، مع عرض تاريخ النشر على الصور والفيديوهات وترتيب الأحدث أولاً افتراضياً.</string>
+    <string name="onboarding_step_select_title">التحديد المتعدد والدمج الاحترافي بدون قص</string>
+    <string name="onboarding_step_select_body">فعّل وضع التحديد بالضغط المطوّل لاختيار عدة صور أو فيديوهات، ثم نزّلها دفعة واحدة أو ادمج الفيديوهات المختارة بالترتيب في ملف واحد عالي الجودة بدون تقطيع.</string>
+    <string name="onboarding_step_accounts_title">إدارة الحسابات وروابط المشاركة المباشرة</string>
+    <string name="onboarding_step_accounts_body">استخدم زر تغيير الحساب بالأعلى لتصفح أي حساب سناب شات أو لصق رابط ستوري مباشر (/t/...)، مع إمكانية تسمية الحسابات المفضّلة وتثبيتها والعودة السريعة إلى الحساب الرسمي.</string>
     <string name="onboarding_step_folder_title">اختيار مكان حفظ التنزيلات</string>
-    <string name="onboarding_step_folder_body">من قائمة الإعدادات يمكنك اختيار مجلد حفظ التنزيلات المفضّل لديك (المعرض، التنزيلات، DCIM أو أي مجلد مخصص على جهازك).</string>
+    <string name="onboarding_step_folder_body">من قائمة الإعدادات يمكنك تحديد مجلد الحفظ المناسب لك: المعرض الافتراضي، Downloads، DCIM، أو اختيار أي مجلد مخصص على ذاكرة جهازك.</string>
+    <string name="onboarding_step_updates_title">تحديثات التطبيق وصفحة الإصدارات</string>
+    <string name="onboarding_step_updates_body">تابع أحدث الإصدارات مباشرة من قسم «تحديثات التطبيق» داخل الإعدادات، مع إمكانية فحص الإصدارات تلقائياً والدخول مباشرة لصفحة الإصدارات الرسمية على GitHub.</string>
     <string name="onboarding_cta_start">فهمت، ابدأ الاستخدام</string>
+
+    <string name="action_find_clean_video">نسخة بدون علامة</string>
+    <string name="cd_find_clean_video">البحث عن الفيديو بأعلى دقة وبدون علامة مائية</string>
+    <string name="alt_video_sheet_title">البحث عن أعلى دقة بدون علامة مائية</string>
+    <string name="alt_video_sheet_subtitle">اختر أي نسخة للمعاينة الفورية داخل المشغل، ثم اعتمدها للاستبدال والتنزيل</string>
+    <string name="alt_video_searching">جارٍ البحث عن النسخ المطابقة وفحص الجودة…</string>
+    <string name="alt_video_deep_searching">جارٍ تنفيذ بحث عميق في روابط الفيديو المباشرة…</string>
+    <string name="alt_video_sort_best">الأفضل</string>
+    <string name="alt_video_sort_quality">الأعلى دقة</string>
+    <string name="alt_video_sort_size">الأكبر حجماً</string>
+    <string name="alt_video_deep_search_label">بحث عميق</string>
+    <string name="alt_video_deep_search_hint">يعرض جميع روابط الفيديو المباشرة من المصدر بدون تقييد المطابقة</string>
+    <string name="alt_video_section_exact">النسخ المطابقة (%1$d)</string>
+    <string name="alt_video_section_close">نتائج قريبة قد تطابق الفيديو (%1$d)</string>
+    <string name="alt_video_section_all_deep">جميع روابط الفيديو المباشرة (%1$d)</string>
+    <string name="alt_video_badge_current">النسخة الحالية</string>
+    <string name="alt_video_badge_previewing">تُعاين الآن</string>
+    <string name="alt_video_badge_clean">الأرجح بدون علامة</string>
+    <string name="alt_video_badge_watermarked">قد تحتوي علامة</string>
+    <string name="alt_video_badge_match">تطابق %1$d%%</string>
+    <string name="alt_video_source_clean">رابط نظيف</string>
+    <string name="alt_video_source_current">المشغّل حالياً</string>
+    <string name="alt_video_source_cache">من الحساب</string>
+    <string name="alt_video_source_live">جلب مباشر</string>
+    <string name="alt_video_source_meta">نسخة بيانات</string>
+    <string name="alt_video_source_stream">رابط مباشر</string>
+    <string name="alt_video_cached_hint">من الذاكرة المؤقتة — اضغط تحديث لإعادة الفحص</string>
+    <string name="alt_video_empty_clean_note">لم يُعثر على نسخة بديلة أنظف بعد. جرّب «بحث عميق» أو افتح الحساب في متصفح سناب التفاعلي.</string>
+    <string name="action_alt_video_adopt">اعتماد هذه النسخة</string>
+    <string name="action_alt_video_preview">معاينة</string>
+    <string name="action_alt_video_open_web_session">فتح في متصفح سناب التفاعلي</string>
+    <string name="action_alt_video_retry_refresh">إعادة البحث</string>
+    <string name="alt_video_preview_banner">تُعاين نسخة بديلة</string>
+    <string name="action_alt_video_restore_original">إلغاء المعاينة</string>
 </resources>

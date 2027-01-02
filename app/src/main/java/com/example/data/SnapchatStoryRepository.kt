@@ -29,7 +29,7 @@ class SnapchatStoryRepository(
     val httpClient: OkHttpClient = defaultHttpClient(),
 ) {
 
-    private val fastMetadataClient: OkHttpClient = httpClient.newBuilder()
+    internal val fastMetadataClient: OkHttpClient = httpClient.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(14, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
@@ -1079,7 +1079,7 @@ class SnapchatStoryRepository(
         )
     }
 
-    private fun buildBrowserRequest(
+    internal fun buildBrowserRequest(
         url: String,
         userAgent: String,
         acceptJson: Boolean = false,
@@ -1135,7 +1135,7 @@ class SnapchatStoryRepository(
         return requestBuilder.build()
     }
 
-    private fun downloadHtml(
+    internal fun downloadHtml(
         url: String,
         userAgent: String,
         acceptJson: Boolean = false,
@@ -1222,9 +1222,16 @@ class SnapchatStoryRepository(
         val existingThumbs = (activeStories.values + pinnedStories.values + posts.values)
             .map { it.thumbnailUrl }
             .toSet()
+        val existingCanonicalThumbs = (activeStories.values + pinnedStories.values + posts.values)
+            .mapNotNull { canonicalThumbnailKey(it.thumbnailUrl) }
+            .toSet()
         val ldJsonItems = parseJsonLdMedia(html, targetSection = ldSection)
         ldJsonItems.forEach { item ->
-            val duplicateByThumb = item.thumbnailUrl != item.mediaUrl && item.thumbnailUrl in existingThumbs
+            val canonThumb = canonicalThumbnailKey(item.thumbnailUrl)
+            val duplicateByThumb = item.thumbnailUrl != item.mediaUrl && (
+                item.thumbnailUrl in existingThumbs ||
+                    (canonThumb != null && canonThumb in existingCanonicalThumbs)
+                )
             if (duplicateByThumb) {
                 skippedDuplicateUrls.add(item.mediaUrl)
                 skippedDuplicateUrls.add(item.thumbnailUrl)
@@ -1981,7 +1988,12 @@ class SnapchatStoryRepository(
 
                 // Extract `videoMetadata.contentUrl` whenever this node itself does not already have a clean sibling snapList/snapUrls
                 val nodeStoryId = readNestedString(node, "storyId")
-                val hasCleanSibling = node.has("snapList") || node.has("snaps") || node.has("snapUrls")
+                val hasCleanSibling = node.has("snapList") ||
+                    node.has("snaps") ||
+                    node.has("snapUrls") ||
+                    node.has("boltMedia") ||
+                    node.has("rawMediaUrl") ||
+                    node.has("originalMediaUrl")
                 val videoMeta = node.optJSONObject("videoMetadata")
                 val videoUrl = normalizeMediaUrl(videoMeta?.optString("contentUrl"))
                 if (!hasCleanSibling &&
@@ -2214,9 +2226,11 @@ class SnapchatStoryRepository(
             }
         }
 
-        // Collect normalized thumbnail URLs of clean unwatermarked videos so Pass 2 never duplicates them
-        // with watermarked `videoMetadata.contentUrl` entries even if storyId formats differ
+        // Collect both exact and canonical thumbnail keys of clean unwatermarked videos so Pass 2
+        // never duplicates them with watermarked `videoMetadata.contentUrl` entries even if
+        // storyId formats, query params, or resize suffixes differ.
         val cleanThumbnails = LinkedHashSet<String>()
+        val cleanCanonicalThumbs = LinkedHashSet<String>()
         for (idx in cleanBeforeSize until out.size) {
             val snap = out[idx].json
             val snapUrls = snap.optJSONObject("snapUrls")
@@ -2225,7 +2239,10 @@ class SnapchatStoryRepository(
                     ?: readNestedString(snap, "thumbnailUrl")
                     ?: readNestedString(snap, "previewUrl")
             )
-            if (thumb != null) cleanThumbnails.add(thumb)
+            if (thumb != null) {
+                cleanThumbnails.add(thumb)
+                canonicalThumbnailKey(thumb)?.let { cleanCanonicalThumbs.add(it) }
+            }
         }
 
         // Pass 2: Also include `spotlightStoryMetadata` entries whose storyId AND thumbnail weren't already extracted cleanly
@@ -2239,6 +2256,7 @@ class SnapchatStoryRepository(
                     out = out,
                     skipStoryIds = cleanStoryIds,
                     skipThumbnails = cleanThumbnails,
+                    skipCanonicalThumbnails = cleanCanonicalThumbs,
                     skipVideoMetadataFallback = false,
                     skippedDuplicateUrls = skippedDuplicateUrls,
                     engagementByStoryId = metaViewsByStoryId,
@@ -2258,6 +2276,7 @@ class SnapchatStoryRepository(
         collectedStoryIds: MutableSet<String>? = null,
         skipStoryIds: Set<String> = emptySet(),
         skipThumbnails: Set<String> = emptySet(),
+        skipCanonicalThumbnails: Set<String> = emptySet(),
         skipVideoMetadataFallback: Boolean = false,
         skippedDuplicateUrls: MutableSet<String>? = null,
         engagementByStoryId: Map<String, Long> = emptyMap(),
@@ -2270,8 +2289,12 @@ class SnapchatStoryRepository(
                 ?: readNestedString(entry, "id")
             val entryVideoThumb = normalizeMediaUrl(entry.optJSONObject("videoMetadata")?.optString("thumbnailUrl"))
                 ?: normalizeMediaUrl(readNestedString(entry, "thumbnailUrl"))
+            val entryCanonThumb = canonicalThumbnailKey(entryVideoThumb)
             val alreadyCleanById = !entryStoryId.isNullOrBlank() && entryStoryId in skipStoryIds
-            val alreadyCleanByThumb = entryVideoThumb != null && entryVideoThumb in skipThumbnails
+            val alreadyCleanByThumb = entryVideoThumb != null && (
+                entryVideoThumb in skipThumbnails ||
+                    (entryCanonThumb != null && entryCanonThumb in skipCanonicalThumbnails)
+                )
             if (alreadyCleanById || alreadyCleanByThumb) {
                 if (skippedDuplicateUrls != null) {
                     val vm = entry.optJSONObject("videoMetadata")
@@ -2306,6 +2329,10 @@ class SnapchatStoryRepository(
                 ?: entry.optJSONObject("playerStory")?.optJSONArray("snapList")
 
             if (snapList != null && snapList.length() > 0) {
+                if (skippedDuplicateUrls != null) {
+                    normalizeMediaUrl(entry.optJSONObject("videoMetadata")?.optString("contentUrl"))
+                        ?.let { skippedDuplicateUrls.add(it) }
+                }
                 if (!entryStoryId.isNullOrBlank()) collectedStoryIds?.add(entryStoryId)
                 extractTaggedSnaps(
                     array = snapList,
@@ -2322,9 +2349,31 @@ class SnapchatStoryRepository(
                 entry.has("videoMetadata") ||
                 entry.has("contentUrl")
             ) {
+                val hasCleanEntryUrl = entry.has("snapUrls") ||
+                    entry.has("boltMedia") ||
+                    entry.has("rawMediaUrl") ||
+                    entry.has("originalMediaUrl") ||
+                    entry.has("mediaUrl") ||
+                    entry.has("encodedMediaUrl")
                 val videoMeta = entry.optJSONObject("videoMetadata")
                 val videoContentUrl = normalizeMediaUrl(videoMeta?.optString("contentUrl"))
-                if (videoMeta != null && videoContentUrl != null) {
+                if (hasCleanEntryUrl) {
+                    // Prefer clean unwatermarked `snapUrls`/`mediaUrl` over watermarked `videoMetadata.contentUrl`
+                    // and blacklist the watermarked sibling URL so raw CDN sweeps never re-add it.
+                    if (skippedDuplicateUrls != null && videoContentUrl != null) {
+                        skippedDuplicateUrls.add(videoContentUrl)
+                    }
+                    if (!entryStoryId.isNullOrBlank()) collectedStoryIds?.add(entryStoryId)
+                    out.add(
+                        TaggedSnap(
+                            json = entry,
+                            title = entryTitle,
+                            defaultToVideo = isSpotlight,
+                            engagementCount = entryEngagement,
+                            inheritedTimestampSec = entryTimestampSec,
+                        )
+                    )
+                } else if (videoMeta != null && videoContentUrl != null) {
                     if (skipVideoMetadataFallback) continue
                     val synth = JSONObject().apply {
                         put("snapId", entryStoryId ?: "spot_$i")
@@ -2724,7 +2773,7 @@ class SnapchatStoryRepository(
         return result
     }
 
-    private fun extractJsonObjectsForKey(text: String, key: String): List<JSONObject> {
+    internal fun extractJsonObjectsForKey(text: String, key: String): List<JSONObject> {
         val result = mutableListOf<JSONObject>()
         val token = "\"$key\":"
         var searchFrom = 0
@@ -2821,25 +2870,32 @@ class SnapchatStoryRepository(
             val mediaObj = snap.optJSONObject("media") ?: snap.optJSONObject("mediaInfo")
             val boltObj = snap.optJSONObject("boltMedia")
 
-            val rawMediaUrl = readNestedString(snapUrls, "mediaUrl")
+            val rawMediaUrl = readNestedString(snapUrls, "rawMediaUrl")
+                ?: readNestedString(snapUrls, "originalMediaUrl")
+                ?: readNestedString(snapUrls, "mediaUrl")
                 ?: readNestedString(snapUrls, "encodedMediaUrl")
                 ?: readNestedString(snapUrls, "streamingMediaUrl")
                 ?: readNestedString(snapUrls, "boltMediaUrl")
                 ?: readNestedString(snapUrls, "url")
+                ?: readNestedString(boltObj, "rawMediaUrl")
                 ?: readNestedString(boltObj, "mediaUrl")
                 ?: readNestedString(boltObj, "url")
+                ?: readNestedString(snap, "rawMediaUrl")
+                ?: readNestedString(snap, "originalMediaUrl")
                 ?: readNestedString(snap, "mediaUrl")
                 ?: readNestedString(snap, "snapMediaUrl")
                 ?: readNestedString(snap, "encodedMediaUrl")
                 ?: readNestedString(snap, "streamingMediaUrl")
                 ?: readNestedString(snap, "boltMediaUrl")
-                ?: readNestedString(snap, "contentUrl")
                 ?: readNestedString(snap, "videoUrl")
                 ?: readNestedString(snap, "imageUrl")
+                ?: readNestedString(mediaObj, "rawMediaUrl")
+                ?: readNestedString(mediaObj, "originalMediaUrl")
                 ?: readNestedString(mediaObj, "mediaUrl")
                 ?: readNestedString(mediaObj, "videoUrl")
                 ?: readNestedString(mediaObj, "imageUrl")
                 ?: readNestedString(mediaObj, "url")
+                ?: readNestedString(snap, "contentUrl")
                 ?: readNestedString(snapUrls, "mediaPreviewUrl")
                 ?: readNestedString(snap, "mediaPreviewUrl")
                 ?: return@forEachIndexed
@@ -2932,7 +2988,7 @@ class SnapchatStoryRepository(
         return cleaned.takeIf { it.isNotBlank() }
     }
 
-    private fun normalizeMediaUrl(raw: String?): String? {
+    internal fun normalizeMediaUrl(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
         val cleaned = raw.trim()
             .replace("\\/", "/")
@@ -2943,6 +2999,25 @@ class SnapchatStoryRepository(
             it.startsWith("https://", ignoreCase = true) ||
                 it.startsWith("http://", ignoreCase = true)
         }
+    }
+
+    /**
+     * Normalizes a Snapchat CDN thumbnail URL to its underlying asset key so identical clean and
+     * watermarked video entries match even when query tokens, resize suffixes (`.256.`, `.410.`,
+     * `._RS0,640_FMjpeg`), or image formats differ.
+     */
+    internal fun canonicalThumbnailKey(rawUrl: String?): String? {
+        val normalized = normalizeMediaUrl(rawUrl) ?: return null
+        val noQuery = normalized.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        val path = noQuery.substringAfter("://").substringAfter('/', missingDelimiterValue = "")
+        if (path.isBlank()) return null
+        return path
+            .replace(Regex("""\._rs[^/]*$"""), "")
+            .replace(Regex("""\.(256|400|410|1023|1034|1322|27)\b"""), "")
+            .replace(Regex("""_fm(jpeg|jpg|png|webp)$"""), "")
+            .replace(Regex("""\.(jpg|jpeg|png|webp|mp4)$"""), "")
+            .trim('/')
+            .takeIf { it.length >= 6 }
     }
 
     private fun isIgnoredAssetUrl(url: String): Boolean {
@@ -2990,7 +3065,7 @@ class SnapchatStoryRepository(
             lower.contains("bolt-gcdn.sc-cdn.net")
     }
 
-    private fun readNestedString(obj: JSONObject?, key: String): String? {
+    internal fun readNestedString(obj: JSONObject?, key: String): String? {
         if (obj == null || !obj.has(key)) return null
         val value = obj.opt(key) ?: return null
         return when (value) {
@@ -3130,11 +3205,11 @@ class SnapchatStoryRepository(
             "curatedHighlightsMetadata",
         )
 
-        private const val DESKTOP_CHROME_UA =
+        internal const val DESKTOP_CHROME_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
-        private const val FIREFOX_DESKTOP_UA =
+        internal const val FIREFOX_DESKTOP_UA =
             "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0"
-        private const val MOBILE_CHROME_UA =
+        internal const val MOBILE_CHROME_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
         private const val IOS_SAFARI_UA =
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"

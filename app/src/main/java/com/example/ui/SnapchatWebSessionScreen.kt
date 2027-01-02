@@ -10,6 +10,7 @@ import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -38,7 +39,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Language
@@ -74,6 +77,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -88,11 +92,13 @@ import com.example.ui.theme.ObsidianElevated
 import com.example.ui.theme.ObsidianOutline
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.SpotlightGold
+import com.example.update.AppUpdateManager
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.util.Collections
 import java.util.Locale
+import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -112,6 +118,11 @@ private enum class WebSessionTab {
     STORIES,
     WEB_LOGIN,
 }
+
+private data class WebSessionHttpError(
+    val url: String,
+    val statusCode: Int,
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -152,11 +163,19 @@ fun SnapchatWebSessionScreen(
     var loadingProgress by remember { mutableIntStateOf(0) }
     var isLoadingPage by remember { mutableStateOf(true) }
     var rendererCrashed by remember { mutableStateOf(false) }
+    var httpError by remember { mutableStateOf<WebSessionHttpError?>(null) }
     var webViewGeneration by remember { mutableIntStateOf(0) }
     var capturedSignalCount by remember { mutableIntStateOf(0) }
     var capturedVideoCount by remember { mutableIntStateOf(0) }
     var capturedPhotoCount by remember { mutableIntStateOf(0) }
 
+    val autoFallbackAttemptedUrls = remember { Collections.synchronizedSet(mutableSetOf<String>()) }
+    val deadWebViews = remember {
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<WebView, Boolean>()))
+    }
+    val destroyedWebViews = remember {
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<WebView, Boolean>()))
+    }
     val currentUrlRef = remember { AtomicReference(startUrl) }
     val selectedTabRef = remember { AtomicReference(selectedTab) }
     val isStoryOverlayActive = remember { AtomicBoolean(selectedTab == WebSessionTab.STORIES) }
@@ -285,7 +304,7 @@ fun SnapchatWebSessionScreen(
     fun triggerImport() {
         SnapchatCookieBridge.markSessionConnected(context)
         val wv = webViewRef.value
-        if (wv != null && !rendererCrashed) {
+        if (wv != null && !rendererCrashed && wv !in deadWebViews && wv !in destroyedWebViews) {
             runCatching {
                 wv.evaluateJavascript(INTERACTIVE_SNAPSHOT_JS) { rawJsResult ->
                     val parsedSnap = parseSyncSnapshotPayload(
@@ -326,25 +345,18 @@ fun SnapchatWebSessionScreen(
 
     BackHandler {
         val wv = webViewRef.value
-        if (wv != null && !rendererCrashed && wv.canGoBack()) {
+        if (wv != null && !rendererCrashed && wv !in deadWebViews && wv !in destroyedWebViews && wv.canGoBack()) {
             wv.goBack()
         } else {
             onClose()
         }
     }
 
-    DisposableEffect(webViewGeneration) {
+    DisposableEffect(Unit) {
         onDispose {
             val wv = webViewRef.value
-            if (wv != null) {
-                runCatching {
-                    wv.stopLoading()
-                    wv.onPause()
-                    wv.removeJavascriptInterface(INTERACTIVE_BRIDGE_NAME)
-                    wv.webViewClient = SafeWebSessionTeardownClient
-                    wv.removeAllViews()
-                    wv.destroy()
-                }
+            if (wv != null && destroyedWebViews.add(wv)) {
+                safeTeardownInteractiveWebView(wv, wv in deadWebViews, mainHandler)
                 webViewRef.value = null
             }
         }
@@ -421,6 +433,8 @@ fun SnapchatWebSessionScreen(
                             }
                             IconButton(
                                 onClick = {
+                                    httpError = null
+                                    autoFallbackAttemptedUrls.remove(currentUrlRef.get().orEmpty())
                                     if (rendererCrashed) {
                                         rendererCrashed = false
                                         webViewGeneration++
@@ -455,6 +469,8 @@ fun SnapchatWebSessionScreen(
                                 currentUrl = profileUrl
                                 currentUrlRef.set(profileUrl)
                                 isStoryOverlayActive.set(false)
+                                httpError = null
+                                autoFallbackAttemptedUrls.remove(profileUrl)
                                 if (rendererCrashed) {
                                     rendererCrashed = false
                                     webViewGeneration++
@@ -491,6 +507,8 @@ fun SnapchatWebSessionScreen(
                                 currentUrl = storiesUrl
                                 currentUrlRef.set(storiesUrl)
                                 isStoryOverlayActive.set(true)
+                                httpError = null
+                                autoFallbackAttemptedUrls.remove(storiesUrl)
                                 if (switchingFromOtherTab) {
                                     synchronized(sniffedMap) {
                                         val iter = sniffedMap.entries.iterator()
@@ -537,6 +555,8 @@ fun SnapchatWebSessionScreen(
                                 selectedTabRef.set(WebSessionTab.WEB_LOGIN)
                                 currentUrl = webLoginUrl
                                 currentUrlRef.set(webLoginUrl)
+                                httpError = null
+                                autoFallbackAttemptedUrls.remove(webLoginUrl)
                                 if (rendererCrashed) {
                                     rendererCrashed = false
                                     webViewGeneration++
@@ -762,7 +782,7 @@ fun SnapchatWebSessionScreen(
                                     )
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                         runCatching {
-                                            setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                                            setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
                                         }
                                     }
                                     runCatching {
@@ -779,11 +799,15 @@ fun SnapchatWebSessionScreen(
                                         useWideViewPort = true
                                         loadWithOverviewMode = true
                                         mediaPlaybackRequiresUserGesture = false
+                                        javaScriptCanOpenWindowsAutomatically = false
+                                        setSupportMultipleWindows(false)
                                         setSupportZoom(true)
                                         builtInZoomControls = true
                                         displayZoomControls = false
                                         mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                                        userAgentString = INTERACTIVE_DESKTOP_CHROME_UA
+                                        // Keep the device's real Android & Chromium version so
+                                        // User-Agent matches Sec-CH-UA* Client Hints (avoids HTTP 400).
+                                        userAgentString = buildCompatibleWebViewUserAgent(userAgentString)
                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                             safeBrowsingEnabled = false
                                         }
@@ -815,6 +839,9 @@ fun SnapchatWebSessionScreen(
                                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                             super.onPageStarted(view, url, favicon)
                                             if (!url.isNullOrBlank() && url.startsWith("http", ignoreCase = true)) {
+                                                if (httpError?.url != url) {
+                                                    httpError = null
+                                                }
                                                 currentUrl = url
                                                 currentUrlRef.set(url)
                                                 if (isActualStoryUrl(url)) {
@@ -822,7 +849,9 @@ fun SnapchatWebSessionScreen(
                                                 }
                                             }
                                             isLoadingPage = true
-                                            runCatching { view?.evaluateJavascript(INTERACTIVE_HOOK_JS, null) }
+                                            if (view != null && view !in deadWebViews && view !in destroyedWebViews) {
+                                                runCatching { view.evaluateJavascript(INTERACTIVE_HOOK_JS, null) }
+                                            }
                                         }
 
                                         override fun onPageFinished(view: WebView?, url: String?) {
@@ -832,10 +861,57 @@ fun SnapchatWebSessionScreen(
                                                 currentUrlRef.set(url)
                                             }
                                             isLoadingPage = false
-                                            runCatching {
-                                                view?.evaluateJavascript(INTERACTIVE_HOOK_JS, null)
-                                                view?.evaluateJavascript(INTERACTIVE_SNAPSHOT_JS, null)
-                                                SnapchatCookieBridge.snapshotCookiesFromWebView(context)
+                                            if (view != null && view !in deadWebViews && view !in destroyedWebViews) {
+                                                runCatching {
+                                                    view.evaluateJavascript(INTERACTIVE_HOOK_JS, null)
+                                                    view.evaluateJavascript(INTERACTIVE_SNAPSHOT_JS, null)
+                                                    SnapchatCookieBridge.snapshotCookiesFromWebView(context)
+                                                }
+                                            }
+                                        }
+
+                                        override fun onReceivedHttpError(
+                                            view: WebView?,
+                                            request: WebResourceRequest?,
+                                            errorResponse: WebResourceResponse?,
+                                        ) {
+                                            super.onReceivedHttpError(view, request, errorResponse)
+                                            if (request?.isForMainFrame != true) return
+                                            val statusCode = errorResponse?.statusCode ?: return
+                                            if (statusCode != 400 && statusCode != 431) return
+
+                                            val failedUrl = request.url?.toString().orEmpty()
+                                            val fallbackUrl = resolveHttp400FallbackUrl(failedUrl, cleanUser)
+                                            if (fallbackUrl != null && autoFallbackAttemptedUrls.add(failedUrl)) {
+                                                mainHandler.post {
+                                                    currentUrl = fallbackUrl
+                                                    currentUrlRef.set(fallbackUrl)
+                                                    httpError = null
+                                                    view?.loadUrl(fallbackUrl)
+                                                }
+                                            } else {
+                                                mainHandler.post {
+                                                    isLoadingPage = false
+                                                    httpError = WebSessionHttpError(
+                                                        url = failedUrl.ifBlank { currentUrlRef.get().orEmpty() },
+                                                        statusCode = statusCode,
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        override fun onReceivedError(
+                                            view: WebView?,
+                                            request: WebResourceRequest?,
+                                            error: WebResourceError?,
+                                        ) {
+                                            super.onReceivedError(view, request, error)
+                                            if (request?.isForMainFrame != true) return
+                                            val failedUrl = request.url?.toString().orEmpty()
+                                            if (!failedUrl.startsWith("http", ignoreCase = true) ||
+                                                error?.errorCode == ERROR_UNSUPPORTED_SCHEME
+                                            ) {
+                                                mainHandler.post { isLoadingPage = false }
                                             }
                                         }
 
@@ -859,6 +935,9 @@ fun SnapchatWebSessionScreen(
                                             view: WebView?,
                                             detail: RenderProcessGoneDetail?,
                                         ): Boolean {
+                                            if (view != null) {
+                                                deadWebViews.add(view)
+                                            }
                                             rendererCrashed = true
                                             isLoadingPage = false
                                             return true
@@ -868,10 +947,195 @@ fun SnapchatWebSessionScreen(
                                     loadUrl(currentUrl)
                                 }
                             },
+                            onRelease = { wv ->
+                                if (destroyedWebViews.add(wv)) {
+                                    safeTeardownInteractiveWebView(wv, wv in deadWebViews, mainHandler)
+                                    if (webViewRef.value === wv) {
+                                        webViewRef.value = null
+                                    }
+                                }
+                            },
                         )
+                    }
+
+                    val activeHttpError = httpError
+                    if (activeHttpError != null) {
+                        val altUrl = resolveAlternateRecoveryUrl(activeHttpError.url, cleanUser)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(ObsidianCanvas.copy(alpha = 0.97f))
+                                .padding(24.dp)
+                                .testTag("web_session_http_error_overlay"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(22.dp),
+                                color = ObsidianCard,
+                                border = BorderStroke(1.dp, SpotlightGold.copy(alpha = 0.45f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(20.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.WarningAmber,
+                                        contentDescription = null,
+                                        tint = SpotlightGold,
+                                        modifier = Modifier.size(40.dp),
+                                    )
+                                    Text(
+                                        text = stringResource(
+                                            R.string.web_session_bad_request_title,
+                                            activeHttpError.statusCode,
+                                        ),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = FontWeight.Bold,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.web_session_bad_request_subtitle),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MistInk,
+                                        textAlign = TextAlign.Center,
+                                    )
+
+                                    Button(
+                                        onClick = {
+                                            val targetAfterReset = altUrl
+                                            httpError = null
+                                            autoFallbackAttemptedUrls.clear()
+                                            SnapchatCookieBridge.clearSession(context)
+                                            onClearSession?.invoke()
+                                            runCatching {
+                                                val cm = CookieManager.getInstance()
+                                                cm.removeAllCookies {
+                                                    runCatching { cm.flush() }
+                                                    mainHandler.post {
+                                                        currentUrl = targetAfterReset
+                                                        currentUrlRef.set(targetAfterReset)
+                                                        webViewGeneration++
+                                                    }
+                                                }
+                                            }.onFailure {
+                                                currentUrl = targetAfterReset
+                                                currentUrlRef.set(targetAfterReset)
+                                                webViewGeneration++
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(14.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = SpotlightGold,
+                                            contentColor = ObsidianCanvas,
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("web_session_clear_cookies_retry_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CleaningServices,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = stringResource(R.string.action_web_session_clear_cookies_retry),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            httpError = null
+                                            autoFallbackAttemptedUrls.remove(altUrl)
+                                            currentUrl = altUrl
+                                            currentUrlRef.set(altUrl)
+                                            webViewRef.value?.loadUrl(altUrl)
+                                        },
+                                        shape = RoundedCornerShape(14.dp),
+                                        border = BorderStroke(1.dp, SpotlightGold.copy(alpha = 0.65f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("web_session_try_alternate_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = null,
+                                            tint = SpotlightGold,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = stringResource(R.string.action_web_session_try_alternate),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = SpotlightGold,
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            AppUpdateManager.openUrlSafely(context, altUrl)
+                                        },
+                                        shape = RoundedCornerShape(14.dp),
+                                        border = BorderStroke(1.dp, ObsidianOutline),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("web_session_open_external_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                            contentDescription = null,
+                                            tint = MistInk,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = stringResource(R.string.action_web_session_open_external),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MistInk,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+private fun safeTeardownInteractiveWebView(
+    wv: WebView,
+    rendererAlreadyDead: Boolean,
+    mainHandler: Handler,
+) {
+    runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
+            }
+        }
+        if (!rendererAlreadyDead) {
+            wv.stopLoading()
+            wv.onPause()
+        }
+        wv.removeJavascriptInterface(INTERACTIVE_BRIDGE_NAME)
+        wv.webChromeClient = null
+        wv.webViewClient = SafeWebSessionTeardownClient
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        wv.removeAllViews()
+        mainHandler.post {
+            runCatching { wv.destroy() }
         }
     }
 }
@@ -881,8 +1145,45 @@ private object SafeWebSessionTeardownClient : WebViewClient() {
 }
 
 private const val INTERACTIVE_BRIDGE_NAME = "SnapInteractiveBridge"
-private const val INTERACTIVE_DESKTOP_CHROME_UA =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+private const val FALLBACK_MOBILE_CHROME_UA =
+    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+/**
+ * Strips WebView-only tokens (`; wv`, `Version/x.y`) while keeping the device's real Android
+ * version and Chromium major version so `User-Agent` matches `Sec-CH-UA*` Client Hints sent by
+ * the system WebView engine (preventing Snapchat/edge HTTP 400 Bad Request rejections).
+ */
+internal fun buildCompatibleWebViewUserAgent(defaultUserAgent: String?): String {
+    val raw = defaultUserAgent?.trim().orEmpty()
+    if (raw.isBlank()) return FALLBACK_MOBILE_CHROME_UA
+    return raw
+        .replace(Regex(";\\s*wv(?=\\s*[;)])", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("\\s*Version/\\d+(?:\\.\\d+)*", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("\\s{2,}"), " ")
+        .trim()
+}
+
+internal fun resolveHttp400FallbackUrl(failedUrl: String, cleanUsername: String): String? {
+    val lower = failedUrl.lowercase(Locale.US)
+    val user = cleanUsername.trim().removePrefix("@")
+    return when {
+        user.isNotBlank() && lower.contains("story.snapchat.com/s/") -> "https://www.snapchat.com/@$user"
+        lower.contains("web.snapchat.com") -> "https://accounts.snapchat.com/accounts/v2/login"
+        else -> null
+    }
+}
+
+private fun resolveAlternateRecoveryUrl(failedUrl: String, cleanUsername: String): String {
+    val lower = failedUrl.lowercase(Locale.US)
+    val user = cleanUsername.trim().removePrefix("@")
+    if (user.isBlank()) return "https://www.snapchat.com"
+    return when {
+        lower.contains("story.snapchat.com") -> "https://www.snapchat.com/@$user"
+        lower.contains("snapchat.com/@") -> "https://www.snapchat.com/add/$user"
+        lower.contains("web.snapchat.com") -> "https://accounts.snapchat.com/accounts/v2/login"
+        else -> "https://www.snapchat.com/@$user"
+    }
+}
 
 private fun shouldBlockAppDeepLink(rawUrl: String): Boolean {
     if (rawUrl.isBlank()) return false
@@ -1372,16 +1673,17 @@ private const val INTERACTIVE_SNAPSHOT_JS = """
         }
 
         var html = document.documentElement ? document.documentElement.outerHTML : '';
-        if (html.length > 900000) html = html.substring(0, 900000);
+        if (html.length > 250000) html = html.substring(0, 250000);
         if (B) {
           try { B.onDomSnapshot(JSON.stringify(items), html); } catch (e) {}
         }
 
+        // Omit html here since onDomSnapshot already delivered it, avoiding doubled IPC payloads.
         return JSON.stringify({
           nextData: nextData,
           chunks: chunks.slice(0, 20),
           items: items,
-          html: html,
+          html: '',
           isStoryOpen: isStoryOpen
         });
       } catch (e) {

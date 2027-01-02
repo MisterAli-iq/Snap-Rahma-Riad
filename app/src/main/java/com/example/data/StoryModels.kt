@@ -35,8 +35,10 @@ data class StoryItem(
     val title: String? = null,
     val viewCount: Long = 0L,
     val expiresAtSec: Long = 0L,
+    val isManuallyPinned: Boolean = false,
 ) {
     fun isActiveStoryExpired(nowSec: Long = System.currentTimeMillis() / 1000L): Boolean {
+        if (isManuallyPinned) return false
         if (section != ContentSection.STORIES || storySubSection != StorySubSection.ACTIVE) {
             return false
         }
@@ -48,6 +50,7 @@ data class StoryItem(
     }
 
     fun resolvedActiveStoryExpirySec(nowSec: Long = System.currentTimeMillis() / 1000L): Long {
+        if (isManuallyPinned) return 0L
         if (expiresAtSec > 0L) return expiresAtSec
         if (timestampSec > 0L) {
             val naturalExpiry = timestampSec + ACTIVE_STORY_LIFETIME_SEC

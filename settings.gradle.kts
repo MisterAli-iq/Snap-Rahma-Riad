@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "RahmaRiadStories"
+rootProject.name = "Snap RahmaRiad"
 
 include(":app")

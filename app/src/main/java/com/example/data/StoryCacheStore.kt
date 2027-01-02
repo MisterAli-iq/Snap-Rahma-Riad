@@ -18,10 +18,127 @@ class StoryCacheStore(private val context: Context) {
         return File(context.filesDir, "snap_cache_${safe}_v4.json")
     }
 
+    private fun permanentHighlightsFileFor(username: String): File {
+        val safe = username.lowercase().replace(Regex("[^a-z0-9._-]"), "_")
+        return File(context.filesDir, "snap_permanent_highlights_${safe}_v1.json")
+    }
+
+    suspend fun loadPermanentHighlights(
+        username: String = ArtistProfile.RAHMA_USERNAME,
+    ): List<StoryItem> = withContext(Dispatchers.IO) {
+        loadPermanentHighlightsBlocking(username)
+    }
+
+    private fun loadPermanentHighlightsBlocking(username: String): List<StoryItem> {
+        return runCatching {
+            val file = permanentHighlightsFileFor(username)
+            if (!file.exists() || file.length() <= 2L) return emptyList()
+            val arr = JSONArray(file.readText())
+            parseItems(
+                array = arr,
+                fallbackSection = ContentSection.STORIES,
+                fallbackSubSection = StorySubSection.PINNED,
+                savedAtSec = System.currentTimeMillis() / 1000L,
+            ).mapIndexed { idx, item ->
+                item.copy(
+                    index = idx,
+                    section = ContentSection.STORIES,
+                    storySubSection = StorySubSection.PINNED,
+                    expiresAtSec = 0L,
+                    isManuallyPinned = true,
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun addPermanentHighlights(
+        username: String = ArtistProfile.RAHMA_USERNAME,
+        newItems: List<StoryItem>,
+    ): List<StoryItem> = withContext(Dispatchers.IO) {
+        if (newItems.isEmpty()) return@withContext loadPermanentHighlightsBlocking(username)
+        val merged = LinkedHashMap<String, StoryItem>()
+        newItems.forEach { item ->
+            merged[item.mediaUrl] = item.copy(
+                section = ContentSection.STORIES,
+                storySubSection = StorySubSection.PINNED,
+                expiresAtSec = 0L,
+                isManuallyPinned = true,
+            )
+        }
+        loadPermanentHighlightsBlocking(username).forEach { existing ->
+            merged.putIfAbsent(existing.mediaUrl, existing)
+        }
+        val finalItems = merged.values.toList().mapIndexed { idx, item ->
+            item.copy(
+                index = idx,
+                section = ContentSection.STORIES,
+                storySubSection = StorySubSection.PINNED,
+                expiresAtSec = 0L,
+                isManuallyPinned = true,
+            )
+        }
+        runCatching {
+            val targetFile = permanentHighlightsFileFor(username)
+            val tmp = File(context.filesDir, "${targetFile.name}.tmp")
+            val json = encodeItems(finalItems).toString()
+            tmp.writeText(json)
+            if (!tmp.renameTo(targetFile)) {
+                targetFile.writeText(json)
+                tmp.delete()
+            }
+        }
+        finalItems
+    }
+
+    suspend fun replacePermanentHighlightUrl(
+        username: String = ArtistProfile.RAHMA_USERNAME,
+        oldUrl: String,
+        updatedItem: StoryItem,
+    ): Unit = withContext(Dispatchers.IO) {
+        val current = loadPermanentHighlightsBlocking(username)
+        if (current.none { it.mediaUrl == oldUrl }) return@withContext
+        val updatedList = current.mapIndexed { idx, item ->
+            if (item.mediaUrl == oldUrl) {
+                updatedItem.copy(
+                    index = idx,
+                    section = ContentSection.STORIES,
+                    storySubSection = StorySubSection.PINNED,
+                    expiresAtSec = 0L,
+                    isManuallyPinned = true,
+                )
+            } else {
+                item.copy(index = idx)
+            }
+        }
+        runCatching {
+            val targetFile = permanentHighlightsFileFor(username)
+            val tmp = File(context.filesDir, "${targetFile.name}.tmp")
+            val json = encodeItems(updatedList).toString()
+            tmp.writeText(json)
+            if (!tmp.renameTo(targetFile)) {
+                targetFile.writeText(json)
+                tmp.delete()
+            }
+        }
+    }
+
     suspend fun load(username: String = ArtistProfile.RAHMA_USERNAME): StoriesPayload? = withContext(Dispatchers.IO) {
         runCatching {
+            val permanentHighlights = loadPermanentHighlightsBlocking(username)
+            val permanentUrls = permanentHighlights.map { it.mediaUrl }.toSet()
             val file = cacheFileFor(username)
-            if (!file.exists() || file.length() <= 2L) return@withContext null
+            if (!file.exists() || file.length() <= 2L) {
+                return@withContext if (permanentHighlights.isNotEmpty()) {
+                    StoriesPayload(
+                        profile = ArtistProfile.forUsername(username),
+                        stories = emptyList(),
+                        pinnedStories = permanentHighlights,
+                        posts = emptyList(),
+                    )
+                } else {
+                    null
+                }
+            }
             val root = JSONObject(file.readText())
             val savedAtMs = root.optLong("savedAtMs", 0L)
             val nowSec = System.currentTimeMillis() / 1000L
@@ -52,19 +169,33 @@ class StoryCacheStore(private val context: Context) {
                 fallbackSection = ContentSection.STORIES,
                 fallbackSubSection = StorySubSection.ACTIVE,
                 savedAtSec = savedAtSec,
-            ).filterNot { it.isActiveStoryExpired(nowSec) }
-            val pinnedStories = parseItems(
+            ).filterNot { it.isActiveStoryExpired(nowSec) || it.mediaUrl in permanentUrls }
+
+            val pinnedMap = LinkedHashMap<String, StoryItem>()
+            permanentHighlights.forEach { pinnedMap[it.mediaUrl] = it }
+            parseItems(
                 array = root.optJSONArray("pinnedStories"),
                 fallbackSection = ContentSection.STORIES,
                 fallbackSubSection = StorySubSection.PINNED,
                 savedAtSec = savedAtSec,
-            )
+            ).forEach { item ->
+                pinnedMap.putIfAbsent(item.mediaUrl, item)
+            }
+            val pinnedStories = pinnedMap.values.toList().mapIndexed { idx, item ->
+                item.copy(
+                    index = idx,
+                    section = ContentSection.STORIES,
+                    storySubSection = StorySubSection.PINNED,
+                    expiresAtSec = 0L,
+                )
+            }
+
             val posts = parseItems(
                 array = root.optJSONArray("posts"),
                 fallbackSection = ContentSection.POSTS,
                 fallbackSubSection = StorySubSection.ACTIVE,
                 savedAtSec = savedAtSec,
-            )
+            ).filterNot { it.mediaUrl in permanentUrls }
 
             if (activeStories.isEmpty() && pinnedStories.isEmpty() && posts.isEmpty() && profile.avatarUrl == null) {
                 null
@@ -136,7 +267,8 @@ class StoryCacheStore(private val context: Context) {
                     put("storySubSection", item.storySubSection.name)
                     put("title", item.title.orEmpty())
                     put("viewCount", item.viewCount)
-                    put("expiresAtSec", item.expiresAtSec)
+                    put("expiresAtSec", if (item.isManuallyPinned) 0L else item.expiresAtSec)
+                    put("isManuallyPinned", item.isManuallyPinned)
                 }
             )
         }
@@ -167,7 +299,9 @@ class StoryCacheStore(private val context: Context) {
             val duration = obj.optInt("durationSec", -1).takeIf { it > 0 }
             val timestampSec = obj.optLong("timestampSec", 0L)
             val rawExpiresAt = obj.optLong("expiresAtSec", 0L)
+            val isManuallyPinned = obj.optBoolean("isManuallyPinned", false)
             val resolvedExpiresAt = when {
+                isManuallyPinned -> 0L
                 section != ContentSection.STORIES || subSection != StorySubSection.ACTIVE -> 0L
                 rawExpiresAt > 0L -> rawExpiresAt
                 timestampSec > 0L -> timestampSec + StoryItem.ACTIVE_STORY_LIFETIME_SEC
@@ -184,10 +318,11 @@ class StoryCacheStore(private val context: Context) {
                     timestampSec = timestampSec,
                     durationSec = duration,
                     section = section,
-                    storySubSection = subSection,
+                    storySubSection = if (isManuallyPinned) StorySubSection.PINNED else subSection,
                     title = obj.optString("title").takeIf { it.isNotBlank() },
                     viewCount = obj.optLong("viewCount", 0L).coerceAtLeast(0L),
                     expiresAtSec = resolvedExpiresAt,
+                    isManuallyPinned = isManuallyPinned,
                 )
             )
         }

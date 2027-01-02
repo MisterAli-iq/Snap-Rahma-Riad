@@ -108,6 +108,11 @@ fun FullScreenStoryViewer(
     onShareStory: (StoryItem) -> Unit,
     isLocalDownloadMode: Boolean = false,
     onDeleteStory: ((StoryItem) -> Unit)? = null,
+    onFindAlternateVideos: ((StoryItem) -> Unit)? = null,
+    alternatePreviewUrl: String? = null,
+    alternatePreviewItemId: String? = null,
+    onRestorePreview: (() -> Unit)? = null,
+    onAdoptPreview: ((StoryItem, String) -> Unit)? = null,
 ) {
     BackHandler(onBack = onClose)
 
@@ -140,8 +145,14 @@ fun FullScreenStoryViewer(
             val isCurrentPage = pagerState.currentPage == page
 
             if (story.mediaType == MediaType.VIDEO) {
+                val effectiveMediaUrl = if (alternatePreviewUrl != null && alternatePreviewItemId == story.id) {
+                    alternatePreviewUrl
+                } else {
+                    story.mediaUrl
+                }
                 StoryVideoPage(
                     story = story,
+                    effectiveMediaUrl = effectiveMediaUrl,
                     isCurrentPage = isCurrentPage,
                     isMuted = isMuted,
                     hideWatermark = false,
@@ -214,6 +225,22 @@ fun FullScreenStoryViewer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (!isLocalDownloadMode &&
+                        activeStory.mediaType == MediaType.VIDEO &&
+                        onFindAlternateVideos != null
+                    ) {
+                        IconButton(
+                            onClick = { onFindAlternateVideos(activeStory) },
+                            modifier = Modifier.testTag("viewer_find_clean_video_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoFixHigh,
+                                contentDescription = stringResource(R.string.cd_find_clean_video),
+                                tint = SpotlightGold,
+                            )
+                        }
+                    }
+
                     if (!isLocalDownloadMode) {
                         // Toggle selection directly from viewer
                         Surface(
@@ -281,6 +308,89 @@ fun FullScreenStoryViewer(
                             contentDescription = stringResource(R.string.action_share),
                             tint = Color.White,
                         )
+                    }
+                }
+            }
+        }
+
+        // Previewing alternate video banner: compare live, then adopt or cancel
+        val isPreviewingActive = alternatePreviewUrl != null &&
+            alternatePreviewItemId == activeStory.id &&
+            alternatePreviewUrl != activeStory.mediaUrl
+        if (isPreviewingActive && !isLocalDownloadMode) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = ObsidianCanvas.copy(alpha = 0.88f),
+                border = BorderStroke(1.dp, SpotlightGold.copy(alpha = 0.65f)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 66.dp, start = 14.dp, end = 14.dp)
+                    .fillMaxWidth()
+                    .testTag("viewer_alternate_preview_banner"),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoFixHigh,
+                        contentDescription = null,
+                        tint = SpotlightGold,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = stringResource(R.string.alt_video_preview_banner),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = SpotlightGold,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (onRestorePreview != null) {
+                        Surface(
+                            onClick = onRestorePreview,
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color.White.copy(alpha = 0.12f),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("viewer_restore_original_button"),
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.action_alt_video_restore_original),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White,
+                                )
+                            }
+                        }
+                    }
+                    if (onAdoptPreview != null) {
+                        Surface(
+                            onClick = { onAdoptPreview(activeStory, alternatePreviewUrl) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = SpotlightGold,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("viewer_adopt_preview_button"),
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.action_alt_video_adopt),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ObsidianCanvas,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -431,6 +541,7 @@ private fun StoryPhotoPage(
 @Composable
 private fun StoryVideoPage(
     story: StoryItem,
+    effectiveMediaUrl: String,
     isCurrentPage: Boolean,
     isMuted: Boolean,
     hideWatermark: Boolean,
@@ -439,20 +550,20 @@ private fun StoryVideoPage(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    val exoPlayer = remember(story.id) {
+    val exoPlayer = remember(story.id, effectiveMediaUrl) {
         ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(story.mediaUrl))
+            setMediaItem(MediaItem.fromUri(effectiveMediaUrl))
             repeatMode = Player.REPEAT_MODE_ONE
             prepare()
         }
     }
 
-    var isPlaying by remember(story.id) { mutableStateOf(false) }
-    var isBuffering by remember(story.id) { mutableStateOf(true) }
-    var currentPosMs by remember(story.id) { mutableLongStateOf(0L) }
-    var durationMs by remember(story.id) { mutableLongStateOf(0L) }
-    var isUserSeeking by remember(story.id) { mutableStateOf(false) }
-    var sliderPosition by remember(story.id) { mutableFloatStateOf(0f) }
+    var isPlaying by remember(story.id, effectiveMediaUrl) { mutableStateOf(false) }
+    var isBuffering by remember(story.id, effectiveMediaUrl) { mutableStateOf(true) }
+    var currentPosMs by remember(story.id, effectiveMediaUrl) { mutableLongStateOf(0L) }
+    var durationMs by remember(story.id, effectiveMediaUrl) { mutableLongStateOf(0L) }
+    var isUserSeeking by remember(story.id, effectiveMediaUrl) { mutableStateOf(false) }
+    var sliderPosition by remember(story.id, effectiveMediaUrl) { mutableFloatStateOf(0f) }
 
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {

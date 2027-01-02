@@ -23,8 +23,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.SwitchAccount
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.Button
@@ -73,6 +76,16 @@ fun OnboardingGuideDialog(
             bodyRes = R.string.onboarding_step_web_body,
         ),
         GuideStepData(
+            icon = Icons.Rounded.PushPin,
+            titleRes = R.string.onboarding_step_highlights_title,
+            bodyRes = R.string.onboarding_step_highlights_body,
+        ),
+        GuideStepData(
+            icon = Icons.Rounded.HighQuality,
+            titleRes = R.string.onboarding_step_clean_media_title,
+            bodyRes = R.string.onboarding_step_clean_media_body,
+        ),
+        GuideStepData(
             icon = Icons.Rounded.TouchApp,
             titleRes = R.string.onboarding_step_select_title,
             bodyRes = R.string.onboarding_step_select_body,
@@ -86,6 +99,11 @@ fun OnboardingGuideDialog(
             icon = Icons.Rounded.FolderOpen,
             titleRes = R.string.onboarding_step_folder_title,
             bodyRes = R.string.onboarding_step_folder_body,
+        ),
+        GuideStepData(
+            icon = Icons.Rounded.SystemUpdate,
+            titleRes = R.string.onboarding_step_updates_title,
+            bodyRes = R.string.onboarding_step_updates_body,
         ),
     )
 

@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.Locale
@@ -63,16 +64,21 @@ sealed interface AppUpdateCheckState {
 object AppUpdateManager {
 
     const val GITHUB_OWNER = "MisterAli-iq"
-    const val GITHUB_REPO = "RahmaRiadStories"
+    const val GITHUB_REPO = "Snap-Rahma-Riad"
+    const val DEFAULT_REPO_SLUG = "$GITHUB_OWNER/$GITHUB_REPO"
     const val LATEST_RELEASE_API_URL =
         "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
     const val RELEASES_PAGE_URL =
         "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
 
+    private val GITHUB_OWNER_REGEX = Regex("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+    private val GITHUB_REPO_REGEX = Regex("^[A-Za-z0-9._-]{1,100}$")
+
     private const val PREFS_NAME = "app_update_prefs_v1"
     private const val KEY_AUTO_CHECK_ENABLED = "auto_check_enabled"
     private const val KEY_LAST_CHECKED_AT_MS = "last_checked_at_ms"
     private const val KEY_LAST_RELEASE_JSON = "last_release_json"
+    private const val KEY_REPO_SLUG = "github_repo_slug"
     private const val AUTO_CHECK_INTERVAL_MS = 30L * 60L * 1000L // 30 minutes
 
     private val httpClient: OkHttpClient by lazy {
@@ -92,14 +98,22 @@ object AppUpdateManager {
     private val _lastCheckedAtMs = MutableStateFlow(0L)
     val lastCheckedAtMs: StateFlow<Long> = _lastCheckedAtMs.asStateFlow()
 
+    private val _configuredRepoSlug = MutableStateFlow(DEFAULT_REPO_SLUG)
+    val configuredRepoSlug: StateFlow<String> = _configuredRepoSlug.asStateFlow()
+
     private var initialized = false
 
     fun initialize(context: Context) {
         val prefs = prefs(context)
         val enabled = prefs.getBoolean(KEY_AUTO_CHECK_ENABLED, true)
         val lastChecked = prefs.getLong(KEY_LAST_CHECKED_AT_MS, 0L)
+        // Always lock to the official repository and clear any previously saved custom override.
+        if (prefs.contains(KEY_REPO_SLUG)) {
+            prefs.edit().remove(KEY_REPO_SLUG).apply()
+        }
         _autoCheckEnabled.value = enabled
         _lastCheckedAtMs.value = lastChecked
+        _configuredRepoSlug.value = DEFAULT_REPO_SLUG
 
         if (!initialized || _updateState.value is AppUpdateCheckState.Idle) {
             val cachedJson = prefs.getString(KEY_LAST_RELEASE_JSON, null)
@@ -147,6 +161,63 @@ object AppUpdateManager {
         return prefs(context).getString(KEY_LAST_RELEASE_JSON, null)
     }
 
+    fun getConfiguredRepoSlug(context: Context): String {
+        val appPrefs = prefs(context)
+        if (appPrefs.contains(KEY_REPO_SLUG)) {
+            appPrefs.edit().remove(KEY_REPO_SLUG).apply()
+        }
+        _configuredRepoSlug.value = DEFAULT_REPO_SLUG
+        return DEFAULT_REPO_SLUG
+    }
+
+    /**
+     * Parses and strictly validates a GitHub repository URL or `owner/repo` slug.
+     * Supports: `owner/repo`, `https://github.com/owner/repo`, `.../releases`, `.../.git`.
+     */
+    fun parseGitHubRepoSlug(rawInput: String): String? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) return null
+
+        val pathPart = when {
+            trimmed.startsWith("https://", ignoreCase = true) ||
+                trimmed.startsWith("http://", ignoreCase = true) -> {
+                val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
+                val host = uri.host?.lowercase(Locale.US).orEmpty()
+                if (host != "github.com" && host != "www.github.com") return null
+                uri.encodedPath.orEmpty()
+            }
+            trimmed.startsWith("github.com/", ignoreCase = true) ||
+                trimmed.startsWith("www.github.com/", ignoreCase = true) -> {
+                trimmed.substringAfter('/')
+            }
+            trimmed.contains("://") || trimmed.contains(' ') -> return null
+            else -> trimmed
+        }
+
+        val cleanedPath = pathPart
+            .substringBefore('?')
+            .substringBefore('#')
+            .trim('/')
+        if (cleanedPath.isBlank()) return null
+
+        val segments = cleanedPath.split('/').filter { it.isNotBlank() }
+        if (segments.size < 2) return null
+
+        val owner = segments[0]
+        val repo = segments[1].removeSuffix(".git")
+        if (!GITHUB_OWNER_REGEX.matches(owner)) return null
+        if (!GITHUB_REPO_REGEX.matches(repo) || repo == "." || repo == "..") return null
+
+        return "$owner/$repo"
+    }
+
+    fun latestReleaseApiUrl(): String = LATEST_RELEASE_API_URL
+
+    fun releasesListApiUrl(): String =
+        "https://api.github.com/repos/$DEFAULT_REPO_SLUG/releases?per_page=5"
+
+    fun releasesPageUrl(): String = RELEASES_PAGE_URL
+
     /**
      * Quiet background check throttled to at most once every 30 minutes.
      * Automatically skipped inside Robolectric / unit test environments.
@@ -187,8 +258,9 @@ object AppUpdateManager {
             _updateState.value = AppUpdateCheckState.Checking
         }
 
+        val activeRepoSlug = _configuredRepoSlug.value
         val result = withContext(Dispatchers.IO) {
-            fetchLatestReleaseBlocking(currentVersionName)
+            fetchLatestReleaseBlocking(currentVersionName, activeRepoSlug)
         }
 
         val nowMs = System.currentTimeMillis()
@@ -245,7 +317,12 @@ object AppUpdateManager {
         data class Failure(val message: String, val httpCode: Int? = null) : FetchOutcome
     }
 
-    private fun fetchLatestReleaseBlocking(currentVersionName: String): FetchOutcome {
+    private fun fetchLatestReleaseBlocking(
+        currentVersionName: String,
+        repoSlug: String,
+    ): FetchOutcome {
+        val validSlug = DEFAULT_REPO_SLUG
+        val fallbackPageUrl = RELEASES_PAGE_URL
         val request = Request.Builder()
             .url(LATEST_RELEASE_API_URL)
             .header("Accept", "application/vnd.github+json")
@@ -259,9 +336,10 @@ object AppUpdateManager {
                 val code = response.code
                 val body = response.body?.string().orEmpty()
                 when {
-                    code == 404 -> FetchOutcome.Failure(
-                        message = "لا توجد إصدارات منشورة بعد، أو أن المستودع على GitHub خاص (Private).",
-                        httpCode = 404,
+                    code == 404 -> fetchFallbackReleaseFromList(
+                        currentVersionName = currentVersionName,
+                        validSlug = validSlug,
+                        fallbackPageUrl = fallbackPageUrl,
                     )
 
                     code == 403 || code == 429 -> FetchOutcome.Failure(
@@ -280,7 +358,7 @@ object AppUpdateManager {
                     )
 
                     else -> {
-                        val parsed = parseReleaseJson(body)
+                        val parsed = parseReleaseJson(body, fallbackPageUrl)
                         FetchOutcome.Success(release = parsed, rawJson = body)
                     }
                 }
@@ -299,11 +377,83 @@ object AppUpdateManager {
     }
 
     /**
+     * When `/releases/latest` returns 404 (e.g., repo has only pre-releases or doesn't exist),
+     * query `/releases?per_page=5` to distinguish an empty repo from an invalid/private link.
+     */
+    private fun fetchFallbackReleaseFromList(
+        currentVersionName: String,
+        validSlug: String,
+        fallbackPageUrl: String,
+    ): FetchOutcome {
+        val listRequest = Request.Builder()
+            .url(releasesListApiUrl())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", "$GITHUB_REPO-Android/$currentVersionName")
+            .get()
+            .build()
+
+        return try {
+            httpClient.newCall(listRequest).execute().use { response ->
+                val code = response.code
+                val body = response.body?.string().orEmpty()
+                when {
+                    response.isSuccessful && body.isNotBlank() -> {
+                        val arr = runCatching { JSONArray(body) }.getOrNull()
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val obj = arr.optJSONObject(i) ?: continue
+                                val rawItem = obj.toString()
+                                val parsed = parseReleaseJson(rawItem, fallbackPageUrl)
+                                if (parsed != null) {
+                                    return FetchOutcome.Success(release = parsed, rawJson = rawItem)
+                                }
+                            }
+                            FetchOutcome.Failure(
+                                message = "تم الوصول إلى المستودع ($validSlug)، لكن لا توجد إصدارات منشورة بعد.",
+                                httpCode = 404,
+                            )
+                        } else {
+                            FetchOutcome.Failure(
+                                message = "رابط المستودع غير صحيح أو تعذّرت قراءة الإصدارات.",
+                                httpCode = 404,
+                            )
+                        }
+                    }
+
+                    code == 404 -> FetchOutcome.Failure(
+                        message = "تعذّر الوصول إلى صفحة الإصدارات الرسمية ($validSlug) حالياً. يمكنك فتحها مباشرة من الزر أدناه.",
+                        httpCode = 404,
+                    )
+
+                    else -> FetchOutcome.Failure(
+                        message = "تعذّر العثور على إصدارات لهذا المستودع (رمز الخطأ: $code).",
+                        httpCode = code,
+                    )
+                }
+            }
+        } catch (_: IOException) {
+            FetchOutcome.Failure(
+                message = "تعذّر الاتصال بـ GitHub. يرجى التحقق من الشبكة ثم المحاولة مجدداً.",
+                httpCode = null,
+            )
+        } catch (_: Exception) {
+            FetchOutcome.Failure(
+                message = "رابط المستودع ($validSlug) غير صحيح أو خاص. يمكنك تعديله من الخانة أدناه.",
+                httpCode = 404,
+            )
+        }
+    }
+
+    /**
      * Parses a GitHub Release JSON object.
      * Draft releases are ignored (returns null).
      * Picks the first asset whose name ends with `.apk` and download URL starts with `https://`.
      */
-    fun parseReleaseJson(rawJson: String): AppUpdateReleaseInfo? {
+    fun parseReleaseJson(
+        rawJson: String,
+        fallbackReleasesUrl: String = releasesPageUrl(),
+    ): AppUpdateReleaseInfo? {
         return runCatching {
             val root = JSONObject(rawJson)
             if (root.optBoolean("draft", false)) return null
@@ -317,7 +467,7 @@ object AppUpdateManager {
             val publishedAtIso = root.optString("published_at").trim()
             val htmlUrl = root.optString("html_url").trim()
                 .takeIf { it.startsWith("https://", ignoreCase = true) }
-                ?: RELEASES_PAGE_URL
+                ?: fallbackReleasesUrl
 
             var apkUrl: String? = null
             var apkName: String? = null
@@ -445,8 +595,9 @@ object AppUpdateManager {
         return openUrlSafely(context, targetUrl)
     }
 
-    fun openReleasesPage(context: Context, url: String = RELEASES_PAGE_URL): Boolean {
-        val safeUrl = url.takeIf { it.startsWith("https://", ignoreCase = true) } ?: RELEASES_PAGE_URL
+    fun openReleasesPage(context: Context, url: String = releasesPageUrl()): Boolean {
+        val defaultUrl = releasesPageUrl()
+        val safeUrl = url.takeIf { it.startsWith("https://", ignoreCase = true) } ?: defaultUrl
         return openUrlSafely(context, safeUrl)
     }
 
@@ -484,6 +635,7 @@ object AppUpdateManager {
         _updateState.value = AppUpdateCheckState.Idle
         _autoCheckEnabled.value = true
         _lastCheckedAtMs.value = 0L
+        _configuredRepoSlug.value = DEFAULT_REPO_SLUG
     }
 
     private fun prefs(context: Context): SharedPreferences {

@@ -4,8 +4,11 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
@@ -51,11 +54,9 @@ internal object SnapchatWebStoryExtractor {
     private const val RENDERER_CRASH_COOLDOWN_MS = 60_000L
     private const val MAX_CHUNKS = 40
     private const val MAX_CHUNK_LENGTH = 500_000
-    private const val MAX_HTML_LENGTH = 1_200_000
+    private const val MAX_HTML_LENGTH = 250_000
 
-    private const val DESKTOP_CHROME_UA =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
-
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val lastRendererCrashElapsedMs = AtomicLong(0L)
 
     private fun isRunningInUnitTest(): Boolean {
@@ -142,8 +143,11 @@ internal object SnapchatWebStoryExtractor {
         var bestPayload: StoriesPayload? = null
         var lastError: Throwable? = null
 
-        for ((url, isDedicatedStoryPage) in routes) {
-            if (isInRendererCrashCooldown()) break
+        routes.forEachIndexed { idx, (url, isDedicatedStoryPage) ->
+            if (isInRendererCrashCooldown()) return@forEachIndexed
+            if (idx > 0) {
+                delay(200L)
+            }
 
             val routeResult = runCatching {
                 extractSingleRoute(
@@ -206,7 +210,7 @@ internal object SnapchatWebStoryExtractor {
         val jsBridge = object {
             @JavascriptInterface
             fun onNextData(json: String?) {
-                if (!json.isNullOrBlank() && json.length <= MAX_HTML_LENGTH) {
+                if (!json.isNullOrBlank() && json.length <= MAX_CHUNK_LENGTH) {
                     nextDataRef.compareAndSet(null, json)
                     if (containsActiveStorySignal(json)) {
                         storyChunkSignal.complete(Unit)
@@ -252,7 +256,7 @@ internal object SnapchatWebStoryExtractor {
                 wv.setWillNotDraw(true)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     runCatching {
-                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
                     }
                 }
 
@@ -269,8 +273,11 @@ internal object SnapchatWebStoryExtractor {
                     loadsImagesAutomatically = false
                     blockNetworkImage = true
                     mediaPlaybackRequiresUserGesture = true
+                    javaScriptCanOpenWindowsAutomatically = false
+                    setSupportMultipleWindows(false)
                     mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                    userAgentString = DESKTOP_CHROME_UA
+                    // Match device's real Android/Chromium version to prevent HTTP 400 and heavy desktop bundles.
+                    userAgentString = com.example.ui.buildCompatibleWebViewUserAgent(userAgentString)
                     cacheMode = WebSettings.LOAD_NO_CACHE
                     setSupportZoom(false)
                     builtInZoomControls = false
@@ -385,15 +392,28 @@ internal object SnapchatWebStoryExtractor {
         } finally {
             val toDestroy = webView
             if (toDestroy != null) {
+                val isDead = rendererDied.get()
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
                     runCatching {
-                        toDestroy.stopLoading()
-                        toDestroy.onPause()
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            runCatching {
+                                toDestroy.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
+                            }
+                        }
+                        if (!isDead) {
+                            toDestroy.stopLoading()
+                            toDestroy.onPause()
+                        }
                         toDestroy.removeJavascriptInterface(BRIDGE_NAME)
+                        toDestroy.webChromeClient = null
                         // Keep a crash-safe WebViewClient during teardown; never loadUrl("about:blank") right before destroy()
                         toDestroy.webViewClient = SafeTeardownWebViewClient
+                        (toDestroy.parent as? ViewGroup)?.removeView(toDestroy)
                         toDestroy.removeAllViews()
-                        toDestroy.destroy()
+                        // Defer native destroy onto next main looper turn so pending renderer IPC finishes cleanly
+                        mainHandler.post {
+                            runCatching { toDestroy.destroy() }
+                        }
                     }
                 }
             }
@@ -475,7 +495,9 @@ internal object SnapchatWebStoryExtractor {
             path.endsWith(".woff") ||
             path.endsWith(".woff2") ||
             path.endsWith(".ttf") ||
-            path.endsWith(".otf")
+            path.endsWith(".otf") ||
+            path.endsWith(".wasm") ||
+            path.endsWith(".map")
     }
 
     private fun containsActiveStorySignal(text: String): Boolean {
@@ -748,6 +770,7 @@ internal object SnapchatWebStoryExtractor {
             }
 
             var html = document.documentElement ? document.documentElement.outerHTML : '';
+            if (html.length > 250000) html = html.substring(0, 250000);
             B.onDomSnapshot(JSON.stringify(items), html);
           } catch (e) {}
         })();

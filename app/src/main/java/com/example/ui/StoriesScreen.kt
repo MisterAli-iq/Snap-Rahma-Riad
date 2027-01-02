@@ -593,7 +593,13 @@ fun RahmaStoriesScreen(
             }
         }
 
-        // Bottom Selection Action Bar: "تنزيل المحدد" beside "دمج وتنزيل"
+        // Bottom Selection Action Bar: optional "نقل إلى أبرز القصص" + "تنزيل المحدد" beside "دمج وتنزيل"
+        val canMoveToHighlights =
+            uiState.activeSection == ContentSection.STORIES &&
+                uiState.activeStorySubSection == StorySubSection.ACTIVE &&
+                uiState.selectedItemsInOrder.any {
+                    it.section == ContentSection.STORIES && it.storySubSection == StorySubSection.ACTIVE
+                }
         SelectionBottomActionBar(
             visible = hasSelection && uiState.viewerIndex == null && !uiState.isDownloadsOpen && !uiState.isSettingsOpen && !uiState.isWebSessionOpen,
             selectedCount = uiState.selectedIds.size,
@@ -604,6 +610,8 @@ fun RahmaStoriesScreen(
             onMergeAndDownload = {
                 runWithGalleryWriteAccess { viewModel.mergeAndDownloadSelected() }
             },
+            showMoveToHighlights = canMoveToHighlights,
+            onMoveToHighlights = viewModel::moveSelectedToHighlights,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .zIndex(2f),
@@ -617,6 +625,7 @@ fun RahmaStoriesScreen(
                     .fillMaxSize()
                     .zIndex(5f),
             ) {
+                val altSheetState = uiState.alternateVideoSheetState
                 FullScreenStoryViewer(
                     stories = visibleStories,
                     initialIndex = activeViewerIndex,
@@ -629,7 +638,38 @@ fun RahmaStoriesScreen(
                     },
                     onToggleSelect = viewModel::toggleItemSelection,
                     onShareStory = ::shareStory,
+                    onFindAlternateVideos = viewModel::openAlternateVideoSearch,
+                    alternatePreviewUrl = altSheetState.previewUrl,
+                    alternatePreviewItemId = altSheetState.targetItemId,
+                    onRestorePreview = viewModel::clearAlternatePreview,
+                    onAdoptPreview = { story, newUrl ->
+                        viewModel.adoptAlternateCandidate(story, newUrl)
+                    },
                 )
+
+                if (altSheetState.isOpen) {
+                    val activeTarget = visibleStories.firstOrNull { it.id == altSheetState.targetItemId }
+                        ?: visibleStories.getOrNull(activeViewerIndex)
+                    AlternateVideoSheet(
+                        state = altSheetState,
+                        imageLoader = imageLoader,
+                        onDismiss = viewModel::dismissAlternateVideoSheet,
+                        onSelectSortMode = viewModel::setAlternateSortMode,
+                        onToggleDeepSearch = viewModel::toggleAlternateDeepSearch,
+                        onRefresh = viewModel::refreshAlternateVideoSearch,
+                        onPreviewCandidate = viewModel::previewAlternateCandidate,
+                        onAdoptCandidate = { candidate ->
+                            if (activeTarget != null) {
+                                viewModel.adoptAlternateCandidate(
+                                    target = activeTarget,
+                                    newUrl = candidate.url,
+                                    newThumbnailUrl = candidate.thumbnailUrl,
+                                )
+                            }
+                        },
+                        onOpenWebSessionFallback = viewModel::openWebSessionForAlternateSearch,
+                    )
+                }
             }
         }
 

@@ -14,6 +14,8 @@ import com.example.data.MediaType
 import com.example.data.StoryItem
 import com.example.ui.SettingsUpdatesSection
 import com.example.ui.StoriesUiState
+import com.example.ui.buildCompatibleWebViewUserAgent
+import com.example.ui.resolveHttp400FallbackUrl
 import com.example.ui.theme.RahmaStoriesTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -144,6 +146,7 @@ class AppUpdateManagerTest {
             releasePageUrl = AppUpdateManager.RELEASES_PAGE_URL,
         )
 
+        var openedUrl: String? = null
         composeTestRule.setContent {
             RahmaStoriesTheme(darkTheme = true) {
                 androidx.compose.foundation.layout.Column(
@@ -160,7 +163,7 @@ class AppUpdateManagerTest {
                         lastCheckedAtMs = System.currentTimeMillis(),
                         onCheckForUpdates = {},
                         onDownloadUpdate = {},
-                        onOpenReleasesPage = {},
+                        onOpenReleasesPage = { openedUrl = it },
                         onToggleAutoCheck = {},
                     )
                 }
@@ -181,6 +184,73 @@ class AppUpdateManagerTest {
         composeTestRule.onNodeWithTag("update_available_card").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("download_update_button").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("open_releases_button").performScrollTo().assertIsDisplayed()
+        // Editable input & save button must be gone; read-only link card opens official releases page
+        composeTestRule.onNodeWithTag("updates_repo_url_input").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("updates_save_repo_button").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("updates_releases_link_card").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("updates_view_releases_button").performScrollTo().performClick()
+        assertEquals(AppUpdateManager.RELEASES_PAGE_URL, openedUrl)
         composeTestRule.onNodeWithTag("auto_check_updates_switch").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun `parseGitHubRepoSlug validates and normalizes repo URLs accurately`() {
+        assertEquals("owner/my-repo", AppUpdateManager.parseGitHubRepoSlug("owner/my-repo"))
+        assertEquals("owner/my-repo", AppUpdateManager.parseGitHubRepoSlug("https://github.com/owner/my-repo"))
+        assertEquals("owner/my-repo", AppUpdateManager.parseGitHubRepoSlug("https://github.com/owner/my-repo/releases/latest"))
+        assertEquals("owner/my-repo", AppUpdateManager.parseGitHubRepoSlug("https://www.github.com/owner/my-repo.git?tab=1#top"))
+        assertEquals("owner/my-repo", AppUpdateManager.parseGitHubRepoSlug("github.com/owner/my-repo/"))
+
+        assertNull(AppUpdateManager.parseGitHubRepoSlug(""))
+        assertNull(AppUpdateManager.parseGitHubRepoSlug("https://google.com/owner/repo"))
+        assertNull(AppUpdateManager.parseGitHubRepoSlug("https://github.com/onlyowner"))
+        assertNull(AppUpdateManager.parseGitHubRepoSlug("javascript:alert(1)"))
+    }
+
+    @Test
+    fun `initialize clears any stale custom repo slug and locks to official releases URL`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        context.getSharedPreferences("app_update_prefs_v1", Context.MODE_PRIVATE)
+            .edit()
+            .putString("github_repo_slug", "bad-owner/bad-repo")
+            .apply()
+
+        AppUpdateManager.initialize(context)
+        assertEquals(AppUpdateManager.DEFAULT_REPO_SLUG, AppUpdateManager.getConfiguredRepoSlug(context))
+        assertEquals(
+            "https://github.com/MisterAli-iq/Snap-Rahma-Riad/releases",
+            AppUpdateManager.releasesPageUrl(),
+        )
+        assertEquals(
+            "https://api.github.com/repos/MisterAli-iq/Snap-Rahma-Riad/releases/latest",
+            AppUpdateManager.latestReleaseApiUrl(),
+        )
+    }
+
+    @Test
+    fun `buildCompatibleWebViewUserAgent strips wv markers while preserving real Android Chromium version`() {
+        val defaultUa = "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP2A; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.6778.135 Mobile Safari/537.36"
+        val cleaned = buildCompatibleWebViewUserAgent(defaultUa)
+        assertFalse(cleaned.contains("; wv"))
+        assertFalse(cleaned.contains("Version/4.0"))
+        assertTrue(cleaned.contains("Android 14"))
+        assertTrue(cleaned.contains("Chrome/131.0.6778.135"))
+
+        val fallback = buildCompatibleWebViewUserAgent("")
+        assertTrue(fallback.contains("Android"))
+        assertTrue(fallback.contains("Chrome/"))
+    }
+
+    @Test
+    fun `resolveHttp400FallbackUrl redirects story and web login pages cleanly`() {
+        assertEquals(
+            "https://www.snapchat.com/@rahmariad",
+            resolveHttp400FallbackUrl("https://story.snapchat.com/s/rahmariad", "rahmariad"),
+        )
+        assertEquals(
+            "https://accounts.snapchat.com/accounts/v2/login",
+            resolveHttp400FallbackUrl("https://web.snapchat.com", "rahmariad"),
+        )
+        assertNull(resolveHttp400FallbackUrl("https://www.snapchat.com/@rahmariad", "rahmariad"))
     }
 }

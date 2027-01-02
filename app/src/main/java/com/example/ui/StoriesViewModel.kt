@@ -5,6 +5,9 @@ import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.AlternateSortMode
+import com.example.data.AlternateVideoCandidate
+import com.example.data.AlternateVideoFinder
 import com.example.data.ArtistProfile
 import com.example.data.ContentSection
 import com.example.data.DownloadLocationConfig
@@ -104,6 +107,7 @@ data class StoriesUiState(
     val downloadsViewerIndex: Int? = null,
     val downloadLocation: DownloadLocationConfig = DownloadLocationConfig(),
     val showOnboardingGuide: Boolean = false,
+    val alternateVideoSheetState: AlternateVideoSheetState = AlternateVideoSheetState(),
 ) {
     val totalStoriesCount: Int
         get() = stories.size + pinnedStories.size
@@ -261,6 +265,7 @@ sealed interface UiEvent {
 class StoriesViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = SnapchatStoryRepository(context = application.applicationContext)
+    private val alternateVideoFinder = AlternateVideoFinder(repository)
     private val cacheStore = StoryCacheStore(application.applicationContext)
     private val savedAccountsStore = SavedAccountsStore(application.applicationContext)
     private val downloadLocationStore = DownloadLocationStore(application.applicationContext)
@@ -287,6 +292,8 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
     private var activeWebFallbackJob: Job? = null
     private var activeBatchJob: Job? = null
     private var activeShareJob: Job? = null
+    private var activeAlternateSearchJob: Job? = null
+    private var activeAlternateTarget: StoryItem? = null
     private var hasAutoSwitchedSection = false
 
     init {
@@ -897,18 +904,40 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
             }
 
             val nowSec = System.currentTimeMillis() / 1000L
+            val manualPinnedMap = LinkedHashMap<String, StoryItem>()
+            state.pinnedStories.filter { it.isManuallyPinned }.forEach { item ->
+                manualPinnedMap[item.mediaUrl] = item.copy(
+                    section = ContentSection.STORIES,
+                    storySubSection = StorySubSection.PINNED,
+                    expiresAtSec = 0L,
+                    isManuallyPinned = true,
+                )
+            }
+            incoming.pinnedStories.filter { it.isManuallyPinned }.forEach { item ->
+                manualPinnedMap.putIfAbsent(
+                    item.mediaUrl,
+                    item.copy(
+                        section = ContentSection.STORIES,
+                        storySubSection = StorySubSection.PINNED,
+                        expiresAtSec = 0L,
+                        isManuallyPinned = true,
+                    ),
+                )
+            }
+            val manualPinnedUrls = manualPinnedMap.keys
+
             val activeMap = LinkedHashMap<String, StoryItem>()
             // Always preserve unexpired active stories (including imported ones) across live refreshes
-            // until their 24-hour lifetime expires.
+            // until their 24-hour lifetime expires, unless permanently moved to highlights.
             state.stories
-                .filterNot { it.isActiveStoryExpired(nowSec) }
+                .filterNot { it.isActiveStoryExpired(nowSec) || it.mediaUrl in manualPinnedUrls }
                 .forEach { existing ->
                     activeMap[existing.mediaUrl] = existing.copy(
                         expiresAtSec = existing.resolvedActiveStoryExpirySec(nowSec),
                     )
                 }
             incoming.stories
-                .filterNot { it.isActiveStoryExpired(nowSec) }
+                .filterNot { it.isActiveStoryExpired(nowSec) || it.mediaUrl in manualPinnedUrls }
                 .forEach { item ->
                     val stamped = item.copy(
                         section = ContentSection.STORIES,
@@ -929,17 +958,27 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
             val activeUrls = mergedActiveStories.map { it.mediaUrl }.toSet()
 
             val pinnedMap = LinkedHashMap<String, StoryItem>()
+            manualPinnedMap.values.forEach { pinnedMap[it.mediaUrl] = it }
             if (!replaceFromLiveFetch) {
-                state.pinnedStories.forEach { if (it.mediaUrl !in activeUrls) pinnedMap[it.mediaUrl] = it }
+                state.pinnedStories.forEach {
+                    if (it.mediaUrl !in activeUrls && it.mediaUrl !in manualPinnedUrls) {
+                        pinnedMap[it.mediaUrl] = it
+                    }
+                }
             }
             incoming.pinnedStories.forEach { item ->
-                if (item.mediaUrl !in activeUrls) {
+                if (item.mediaUrl !in activeUrls && item.mediaUrl !in manualPinnedUrls) {
                     val existing = pinnedMap[item.mediaUrl]
                     pinnedMap[item.mediaUrl] = if (existing == null) item else pickRicherItem(existing, item)
                 }
             }
             val mergedPinnedStories = pinnedMap.values.toList().mapIndexed { idx, item ->
-                item.copy(index = idx, section = ContentSection.STORIES, storySubSection = StorySubSection.PINNED)
+                item.copy(
+                    index = idx,
+                    section = ContentSection.STORIES,
+                    storySubSection = StorySubSection.PINNED,
+                    expiresAtSec = if (item.isManuallyPinned) 0L else item.expiresAtSec,
+                )
             }
             val allStoryUrls = activeUrls + mergedPinnedStories.map { it.mediaUrl }
 
@@ -1017,8 +1056,14 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun pickRicherItem(existing: StoryItem, incoming: StoryItem): StoryItem {
-        val existingIsStructured = !existing.id.startsWith("cdn_") && !existing.id.startsWith("dom_")
-        val incomingIsStructured = !incoming.id.startsWith("cdn_") && !incoming.id.startsWith("dom_")
+        fun isCleanStructured(id: String): Boolean =
+            !id.startsWith("cdn_") &&
+                !id.startsWith("dom_") &&
+                !id.startsWith("ld_") &&
+                !id.startsWith("vm_")
+
+        val existingIsStructured = isCleanStructured(existing.id)
+        val incomingIsStructured = isCleanStructured(incoming.id)
 
         val preferredType = when {
             incomingIsStructured && !existingIsStructured -> incoming.mediaType
@@ -1180,8 +1225,295 @@ class StoriesViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * Moves selected Active Stories permanently into Highlights ("أبرز القصص").
+     * Moved items are stored separately with no expiry so they never vanish after 24h or refreshes.
+     */
+    fun moveSelectedToHighlights() {
+        val snapshot = _uiState.value
+        val activeToMove = snapshot.selectedItemsInOrder.filter {
+            it.section == ContentSection.STORIES && it.storySubSection == StorySubSection.ACTIVE
+        }
+        if (activeToMove.isEmpty()) return
+
+        val targetUsername = snapshot.activeUsername
+        val movedUrls = activeToMove.map { it.mediaUrl }.toSet()
+        val promoted = activeToMove.map { item ->
+            item.copy(
+                section = ContentSection.STORIES,
+                storySubSection = StorySubSection.PINNED,
+                expiresAtSec = 0L,
+                isManuallyPinned = true,
+            )
+        }
+
+        var updatedPayloadToCache: StoriesPayload? = null
+        _uiState.update { state ->
+            val remainingActive = state.stories
+                .filterNot { it.mediaUrl in movedUrls }
+                .mapIndexed { idx, item -> item.copy(index = idx) }
+
+            val mergedPinnedMap = LinkedHashMap<String, StoryItem>()
+            promoted.forEach { mergedPinnedMap[it.mediaUrl] = it }
+            state.pinnedStories.forEach { existing ->
+                mergedPinnedMap.putIfAbsent(existing.mediaUrl, existing)
+            }
+            val updatedPinned = mergedPinnedMap.values.toList().mapIndexed { idx, item ->
+                item.copy(
+                    index = idx,
+                    section = ContentSection.STORIES,
+                    storySubSection = StorySubSection.PINNED,
+                    expiresAtSec = if (item.isManuallyPinned) 0L else item.expiresAtSec,
+                )
+            }
+
+            updatedPayloadToCache = StoriesPayload(
+                profile = state.profile,
+                stories = remainingActive,
+                pinnedStories = updatedPinned,
+                posts = state.posts,
+            )
+
+            state.copy(
+                stories = remainingActive,
+                pinnedStories = updatedPinned,
+                isSelectionMode = false,
+                selectedIds = emptyList(),
+            )
+        }
+
+        viewModelScope.launch {
+            cacheStore.addPermanentHighlights(targetUsername, promoted)
+            updatedPayloadToCache?.let { cacheStore.save(targetUsername, it) }
+            val count = promoted.size
+            val message = if (count == 1) {
+                "تم نقل قصة واحدة إلى أبرز القصص بشكل دائم"
+            } else {
+                "تم نقل $count عناصر إلى أبرز القصص بشكل دائم"
+            }
+            _events.emit(UiEvent.ShowMessage(message))
+        }
+    }
+
     fun closeViewer() {
-        _uiState.update { it.copy(viewerIndex = null) }
+        activeAlternateSearchJob?.cancel()
+        activeAlternateTarget = null
+        _uiState.update {
+            it.copy(
+                viewerIndex = null,
+                alternateVideoSheetState = AlternateVideoSheetState(),
+            )
+        }
+    }
+
+    fun openAlternateVideoSearch(target: StoryItem) {
+        activeAlternateTarget = target
+        val currentSheet = _uiState.value.alternateVideoSheetState
+        val deepMode = if (currentSheet.targetItemId == target.id) currentSheet.deepSearchEnabled else false
+        val cached = alternateVideoFinder.getCachedResult(target, deepSearch = deepMode)
+        _uiState.update {
+            it.copy(
+                alternateVideoSheetState = currentSheet.copy(
+                    isOpen = true,
+                    isLoading = cached == null,
+                    targetItemId = target.id,
+                    result = cached?.copy(usedCache = true),
+                    deepSearchEnabled = deepMode,
+                )
+            )
+        }
+        if (cached == null) {
+            runAlternateVideoSearch(target = target, deepSearch = deepMode, forceRefresh = false)
+        }
+    }
+
+    fun dismissAlternateVideoSheet() {
+        _uiState.update {
+            it.copy(
+                alternateVideoSheetState = it.alternateVideoSheetState.copy(isOpen = false)
+            )
+        }
+    }
+
+    fun setAlternateSortMode(sortMode: AlternateSortMode) {
+        _uiState.update {
+            it.copy(
+                alternateVideoSheetState = it.alternateVideoSheetState.copy(sortMode = sortMode)
+            )
+        }
+    }
+
+    fun toggleAlternateDeepSearch() {
+        val target = activeAlternateTarget ?: return
+        val nextDeep = !_uiState.value.alternateVideoSheetState.deepSearchEnabled
+        val cached = alternateVideoFinder.getCachedResult(target, deepSearch = nextDeep)
+        _uiState.update {
+            it.copy(
+                alternateVideoSheetState = it.alternateVideoSheetState.copy(
+                    deepSearchEnabled = nextDeep,
+                    isLoading = cached == null,
+                    result = cached?.copy(usedCache = true) ?: it.alternateVideoSheetState.result,
+                )
+            )
+        }
+        if (cached == null) {
+            runAlternateVideoSearch(target = target, deepSearch = nextDeep, forceRefresh = false)
+        }
+    }
+
+    fun refreshAlternateVideoSearch() {
+        val target = activeAlternateTarget ?: return
+        val deepMode = _uiState.value.alternateVideoSheetState.deepSearchEnabled
+        runAlternateVideoSearch(target = target, deepSearch = deepMode, forceRefresh = true)
+    }
+
+    private fun runAlternateVideoSearch(
+        target: StoryItem,
+        deepSearch: Boolean,
+        forceRefresh: Boolean,
+    ) {
+        activeAlternateSearchJob?.cancel()
+        val snapshot = _uiState.value
+        val targetUsername = snapshot.activeUsername
+        val loadedItems = snapshot.allAccountItems
+        _uiState.update {
+            it.copy(
+                alternateVideoSheetState = it.alternateVideoSheetState.copy(
+                    isLoading = true,
+                    targetItemId = target.id,
+                    deepSearchEnabled = deepSearch,
+                )
+            )
+        }
+        activeAlternateSearchJob = viewModelScope.launch {
+            try {
+                val result = alternateVideoFinder.findAlternates(
+                    target = target,
+                    username = targetUsername,
+                    loadedItems = loadedItems,
+                    deepSearch = deepSearch,
+                    forceRefresh = forceRefresh,
+                )
+                if (activeAlternateTarget?.id == target.id) {
+                    _uiState.update {
+                        it.copy(
+                            alternateVideoSheetState = it.alternateVideoSheetState.copy(
+                                isLoading = false,
+                                result = result,
+                            )
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (activeAlternateTarget?.id == target.id) {
+                    _uiState.update {
+                        it.copy(
+                            alternateVideoSheetState = it.alternateVideoSheetState.copy(isLoading = false)
+                        )
+                    }
+                    _events.emit(
+                        UiEvent.ShowMessage(
+                            message = e.localizedMessage ?: "تعذّر البحث عن نسخ بديلة للفيديو",
+                            isError = true,
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun previewAlternateCandidate(candidate: AlternateVideoCandidate) {
+        _uiState.update {
+            it.copy(
+                alternateVideoSheetState = it.alternateVideoSheetState.copy(
+                    isOpen = false,
+                    previewUrl = candidate.url,
+                )
+            )
+        }
+    }
+
+    fun clearAlternatePreview() {
+        _uiState.update {
+            it.copy(
+                alternateVideoSheetState = it.alternateVideoSheetState.copy(previewUrl = null)
+            )
+        }
+    }
+
+    fun adoptAlternateCandidate(target: StoryItem, newUrl: String, newThumbnailUrl: String? = null) {
+        val cleanNewUrl = newUrl.trim()
+        if (cleanNewUrl.isBlank() || cleanNewUrl == target.mediaUrl) {
+            clearAlternatePreview()
+            return
+        }
+        val oldUrl = target.mediaUrl
+        val targetUsername = _uiState.value.activeUsername
+        var updatedItemForPermanent: StoryItem? = null
+        var updatedPayloadToCache: StoriesPayload? = null
+
+        fun replaceInList(list: List<StoryItem>): List<StoryItem> = list.map { item ->
+            if (item.id == target.id || item.mediaUrl == oldUrl) {
+                val replaced = item.copy(
+                    mediaUrl = cleanNewUrl,
+                    thumbnailUrl = newThumbnailUrl?.takeIf { it.isNotBlank() } ?: item.thumbnailUrl,
+                )
+                if (item.isManuallyPinned) {
+                    updatedItemForPermanent = replaced
+                }
+                replaced
+            } else {
+                item
+            }
+        }
+
+        _uiState.update { state ->
+            val newStories = replaceInList(state.stories)
+            val newPinned = replaceInList(state.pinnedStories)
+            val newPosts = replaceInList(state.posts)
+            updatedPayloadToCache = StoriesPayload(
+                profile = state.profile,
+                stories = newStories,
+                pinnedStories = newPinned,
+                posts = newPosts,
+            )
+            state.copy(
+                stories = newStories,
+                pinnedStories = newPinned,
+                posts = newPosts,
+                alternateVideoSheetState = AlternateVideoSheetState(),
+            )
+        }
+
+        alternateVideoFinder.clearCacheFor(target)
+        activeAlternateTarget = target.copy(
+            mediaUrl = cleanNewUrl,
+            thumbnailUrl = newThumbnailUrl?.takeIf { it.isNotBlank() } ?: target.thumbnailUrl,
+        )
+
+        viewModelScope.launch {
+            updatedItemForPermanent?.let { replaced ->
+                cacheStore.replacePermanentHighlightUrl(targetUsername, oldUrl, replaced)
+            }
+            updatedPayloadToCache?.let { cacheStore.save(targetUsername, it) }
+            _events.emit(UiEvent.ShowMessage("تم اعتماد النسخة الجديدة للتشغيل والتنزيل بنجاح"))
+        }
+    }
+
+    fun openWebSessionForAlternateSearch() {
+        val username = _uiState.value.activeUsername
+        _uiState.update {
+            it.copy(
+                viewerIndex = null,
+                alternateVideoSheetState = AlternateVideoSheetState(),
+                isWebSessionOpen = true,
+                webSessionInitialUrl = "https://www.snapchat.com/@$username",
+                isSettingsOpen = false,
+                isDownloadsOpen = false,
+            )
+        }
     }
 
     fun dismissOnboardingGuide() {

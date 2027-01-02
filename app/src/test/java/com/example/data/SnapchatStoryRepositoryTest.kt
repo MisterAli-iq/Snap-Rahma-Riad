@@ -689,7 +689,70 @@ class SnapchatStoryRepositoryTest {
         assertTrue(payload.stories.none { it.isActiveStoryExpired(nowSec) })
         assertTrue(payload.stories.all { it.isActiveStoryExpired(nowSec + StoryItem.ACTIVE_STORY_LIFETIME_SEC + 10L) })
     }
+
+    @Test
+    fun `canonicalThumbnailKey matches resize and query variants and prefers clean snapUrls over watermarked contentUrl`() {
+        val k1 = repo.canonicalThumbnailKey("https://cf-st.sc-cdn.net/d/AbCdEf123.256.jpg?bo=aaa&uc=8")
+        val k2 = repo.canonicalThumbnailKey("https://cf-st.sc-cdn.net/d/AbCdEf123.410.webp?bo=bbb&uc=16")
+        assertNotNull(k1)
+        assertEquals(k1, k2)
+
+        val html = """
+            <html><head>
+            <script type="application/ld+json">
+            {
+              "@type": "VideoObject",
+              "name": "فيديو سبوتلايت",
+              "contentUrl": "https://cf-st.sc-cdn.net/d/WATERMARKED_LD_VIDEO.mp4",
+              "thumbnailUrl": "https://cf-st.sc-cdn.net/d/SharedThumb999.410.jpg?bo=ld"
+            }
+            </script>
+            </head><body>
+            <script id="__NEXT_DATA__" type="application/json">
+            {
+              "props": {
+                "pageProps": {
+                  "spotlightHighlights": [
+                    {
+                      "storyId": {"value": "sp_clean_1"},
+                      "snapList": [
+                        {
+                          "snapId": {"value": "sp_snap_1"},
+                          "snapMediaType": 1,
+                          "snapUrls": {
+                            "mediaUrl": "https://bolt-gcdn.sc-cdn.net/3/CLEAN_ORIGINAL.1034.IRZXSOY?mo=GlClean&uc=8",
+                            "mediaPreviewUrl": {"value": "https://cf-st.sc-cdn.net/d/SharedThumb999.256.jpg?bo=clean"}
+                          }
+                        }
+                      ]
+                    }
+                  ],
+                  "spotlightStoryMetadata": [
+                    {
+                      "storyId": {"value": "sp_meta_same_thumb"},
+                      "snapUrls": {
+                        "mediaUrl": "https://bolt-gcdn.sc-cdn.net/3/CLEAN_SIBLING.1034.IRZXSOY?mo=GlSib&uc=8"
+                      },
+                      "videoMetadata": {
+                        "contentUrl": "https://cf-st.sc-cdn.net/d/WATERMARKED_META.mp4",
+                        "thumbnailUrl": "https://cf-st.sc-cdn.net/d/UniqueSiblingThumb777.410.jpg"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+            </script>
+            </body></html>
+        """.trimIndent()
+
+        val payload = repo.parseHtmlDocument(html)
+        assertNotNull(payload)
+        payload!!
+        val urls = payload.posts.map { it.mediaUrl }
+        assertTrue(urls.any { it.contains("CLEAN_ORIGINAL") })
+        assertTrue(urls.any { it.contains("CLEAN_SIBLING") })
+        assertTrue(urls.none { it.contains("WATERMARKED_LD_VIDEO") })
+        assertTrue(urls.none { it.contains("WATERMARKED_META") })
+    }
 }
-
-
-

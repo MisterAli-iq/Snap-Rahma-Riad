@@ -1074,6 +1074,8 @@ fun SelectionBottomActionBar(
     onDownloadSelected: () -> Unit,
     onMergeAndDownload: () -> Unit,
     modifier: Modifier = Modifier,
+    showMoveToHighlights: Boolean = false,
+    onMoveToHighlights: () -> Unit = {},
 ) {
     AnimatedVisibility(
         visible = visible,
@@ -1113,6 +1115,36 @@ fun SelectionBottomActionBar(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+
+                if (showMoveToHighlights) {
+                    OutlinedButton(
+                        onClick = onMoveToHighlights,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("move_to_highlights_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, SpotlightGold.copy(alpha = 0.7f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = SpotlightGold.copy(alpha = 0.12f),
+                            contentColor = SpotlightGold,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PushPin,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "${stringResource(R.string.action_move_to_highlights)} ($selectedCount)",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
 
                 Row(
